@@ -55,6 +55,11 @@ class InstallCommandTest(unittest.TestCase):
             ("python -m pip --no-cache-dir install x", "pip"), ("uv --directory web sync", "uv"),
             ("uv --project api pip install x", "uv"), ("uv pip --quiet install x", "uv"),
             ("yarn --immutable", "yarn"),
+            ("npm --prefix tool ci", "npm"), ("npm --prefix pip install", "npm"),
+            ("npm --prefix sync ci", "npm"), ("npm --prefix install ci", "npm"),
+            ("uv --directory tool sync", "uv"), ("uv --directory sync sync", "uv"),
+            ("pip --target pip install x", "pip"), ("pnpm --dir i install", "pnpm"),
+            ("npm --silent install", "npm"),
         ]:
             with self.subTest(script=script):
                 self.assertFinds(script, manager)

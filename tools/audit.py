@@ -128,17 +128,36 @@ def _safe_chain_ref(step: dict[str, Any]) -> str | None:
     return match.group("ref") if match else None
 
 
+def _strip_expr(value: Any) -> str:
+    text = str(value).strip()
+    match = re.fullmatch(r"\$\{\{(.*)\}\}", text, re.S)
+    if match:
+        text = match.group(1).strip()
+    return " ".join(text.split())
+
+
 def _condition(step: dict[str, Any]) -> str:
     """Normalised `if:` of a step: `${{ }}` stripped, whitespace collapsed; '' if unconditional."""
     cond = step.get("if")
     if cond is None or cond is True:
         return ""
-    text = str(cond).strip()
-    match = re.fullmatch(r"\$\{\{(.*)\}\}", text, re.S)
-    if match:
-        text = match.group(1).strip()
-    text = " ".join(text.split())
+    text = _strip_expr(cond)
     return "" if text.lower() in _UNCONDITIONAL else text
+
+
+def _safe_chain_gap(step: dict[str, Any]) -> str | None:
+    """Why a SHA-pinned safe-chain step may not protect later steps, or None if it does."""
+    coe = step.get("continue-on-error")
+    if coe is not None and coe is not False and _strip_expr(coe).lower() != "false":
+        return "has continue-on-error, so later installs run even if it fails"
+    with_ = step.get("with")
+    enabled = with_.get("enabled") if isinstance(with_, dict) else None
+    if enabled is not None:
+        raw = str(enabled).strip()
+        is_expression = "${{" in raw
+        if not is_expression and raw.lower() not in _ENABLED_ON:
+            return f"is disabled with enabled: {raw!r}"
+    return None
 
 
 def check_steps(steps: Any, file: str, job: str, report: Report) -> None:
@@ -147,15 +166,24 @@ def check_steps(steps: Any, file: str, job: str, report: Report) -> None:
         return
     last_toolchain = -1
     last_safe_chain = -1  # index of the latest SHA-pinned safe-chain step seen so far
-    safe_chain_condition = ""  # its normalised `if:`; '' when it always runs
+    safe_chain_condition = ""  # its normalised `if:`; '' when it runs whenever earlier steps succeeded
+    safe_chain_always = False  # its `if:` is always(): it also runs after an earlier failure
     for index, step in enumerate(steps):
         if not isinstance(step, dict):
             continue
         ref = _safe_chain_ref(step)
         if ref is not None:
             if _SHA.match(ref):
+                gap = _safe_chain_gap(step)
+                if gap:
+                    # Not counted as coverage; installs after it are reported as unprotected.
+                    report.violations.append(Finding(file, job, f"step {index + 1}: {ACTION_REPO} {gap}"))
+                    continue
                 last_safe_chain = index
                 safe_chain_condition = _condition(step)
+                safe_chain_always = safe_chain_condition.lower() == "always()"
+                if safe_chain_always:
+                    safe_chain_condition = ""
             else:
                 report.violations.append(Finding(
                     file, job, f"step {index + 1}: {ACTION_REPO}@{ref} is not pinned to a 40-character commit SHA"))
@@ -179,6 +207,13 @@ def check_steps(steps: Any, file: str, job: str, report: Report) -> None:
                 file, job,
                 f"{label!s} ({what} install): toolchain setup at step {last_toolchain + 1} runs after the "
                 f"safe-chain step at step {last_safe_chain + 1} and shadows its shims"))
+        elif _STATUS_OVERRIDE.search(_condition(step)) and not safe_chain_always:
+            # e.g. `if: always()` / `failure()`: the install can run after an earlier step failed,
+            # when the safe-chain step was skipped by its implicit success() check.
+            report.violations.append(Finding(
+                file, job,
+                f"{label!s} ({what} install) runs with `if: {_condition(step)}` and can run after the "
+                f"safe-chain step at step {last_safe_chain + 1} was skipped; give that step `if: always()`"))
         elif safe_chain_condition and _condition(step) != safe_chain_condition:
             # The safe-chain step can be skipped (if: ...) while this install still runs. An install
             # guarded by exactly the same condition is covered; anything else is reported.
