@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Audit GitHub Actions workflows and local composite actions for safe-chain coverage.
+
+For every job (or composite action) that runs a package install command, every install step must
+be preceded by a ``dodopayments/safe-chain-action@<40-hex SHA>`` step that comes after the most
+recent toolchain-setup step (setup-node, setup-python, setup-uv, setup-bun, pnpm/action-setup).
+A toolchain setup prepends its own bin directory to PATH, which would shadow the safe-chain shims
+if it ran after the action.
+
+Usage:
+    audit.py [--json] PATH [PATH ...]
+
+Each PATH is a repository root (``.github/workflows/*.y[a]ml`` and ``.github/actions/**/action.y[a]ml``
+are scanned) or a single workflow / action file. Exit status: 0 when there are no violations,
+1 when there is at least one violation (unparsable files count as violations), 2 on usage errors.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+ACTION_REPO = "dodopayments/safe-chain-action"
+_ACTION_USES = re.compile(r"^dodopayments/safe-chain-action@(?P<ref>\S+)$", re.IGNORECASE)
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+
+TOOLCHAIN_ACTIONS = (
+    "actions/setup-node",
+    "actions/setup-python",
+    "astral-sh/setup-uv",
+    "oven-sh/setup-bun",
+    "pnpm/action-setup",
+)
+
+# A command word at the start of a shell command: line start, or after ; & | ( ` $( or `then`/`do`.
+_CMD_START = r"(?:^|[;&|(`]|\$\(|\bthen\b|\bdo\b|\bexec\b|\bsudo\b|\bxargs\b)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
+_END = r"(?=$|[\s;&|)`])"
+# Global options before the subcommand, e.g. `npm --prefix web ci`, `pnpm -r --filter x install`.
+_OPTS = r"(?:-{1,2}[A-Za-z][\w-]*(?:=\S+|\s+(?!-)(?!(?:install|i|ci|add)" + _END + r")[^\s;&|]+)?\s+)*"
+INSTALL_PATTERNS = [
+    ("npm", re.compile(
+        _CMD_START + r"npm\s+" + _OPTS
+        + r"(?:install|i|ci|add|it|cit|clean-install|install-test|install-ci-test)" + _END, re.M)),
+    # Bare `yarn` (optionally followed by flags) installs; `yarn build` does not.
+    ("yarn", re.compile(_CMD_START + r"yarn(?=$|[;&|)`]|\s+-|\s*$)", re.M)),
+    ("yarn", re.compile(_CMD_START + r"yarn\s+" + _OPTS + r"(?:install|add)" + _END, re.M)),
+    ("pnpm", re.compile(_CMD_START + r"pnpm\s+" + _OPTS + r"(?:install|i|add)" + _END, re.M)),
+    ("bun", re.compile(_CMD_START + r"bun\s+" + _OPTS + r"(?:install|i|add)" + _END, re.M)),
+    ("pip", re.compile(_CMD_START + r"(?:pip3?|python[0-9.]*\s+-m\s+pip)\s+install" + _END, re.M)),
+    ("uv", re.compile(_CMD_START + r"uv\s+(?:sync|add|pip\s+install|tool\s+install)" + _END, re.M)),
+    ("pipx", re.compile(_CMD_START + r"pipx\s+install" + _END, re.M)),
+    ("poetry", re.compile(_CMD_START + r"poetry\s+(?:install|add)" + _END, re.M)),
+]
+
+# Workflows whose only triggers are these, and whose name or path matches _RELEASE_NAME, are out of
+# scope for the rollout (release/publish/deploy/docker workflows, follow-up wave R).
+_RELEASE_TRIGGERS = {"release", "workflow_dispatch", "schedule"}
+_RELEASE_NAME = re.compile(r"release|publish|deploy|docker", re.IGNORECASE)
+
+
+@dataclass
+class Finding:
+    file: str
+    job: str
+    message: str
+
+
+@dataclass
+class Report:
+    checked: list[str] = field(default_factory=list)
+    skipped: list[Finding] = field(default_factory=list)
+    violations: list[Finding] = field(default_factory=list)
+
+
+def _strip_comments(script: str) -> str:
+    return "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
+
+
+def install_commands(script: str) -> list[str]:
+    """Return the package managers whose install commands appear in a shell script."""
+    text = _strip_comments(script)
+    found: list[str] = []
+    for manager, pattern in INSTALL_PATTERNS:
+        if pattern.search(text) and manager not in found:
+            found.append(manager)
+    return found
+
+
+def _uses_name(uses: str) -> str:
+    return uses.split("@", 1)[0].lower()
+
+
+def _is_toolchain(step: dict[str, Any]) -> bool:
+    uses = step.get("uses")
+    return isinstance(uses, str) and _uses_name(uses) in TOOLCHAIN_ACTIONS
+
+
+def _safe_chain_ref(step: dict[str, Any]) -> str | None:
+    uses = step.get("uses")
+    if not isinstance(uses, str):
+        return None
+    match = _ACTION_USES.match(uses.strip())
+    return match.group("ref") if match else None
+
+
+def check_steps(steps: Any, file: str, job: str, report: Report) -> None:
+    """Check one job's (or composite action's) steps and record violations."""
+    if not isinstance(steps, list):
+        return
+    last_toolchain = -1
+    last_safe_chain = -1  # index of the latest SHA-pinned safe-chain step seen so far
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+        ref = _safe_chain_ref(step)
+        if ref is not None:
+            if _SHA.match(ref):
+                last_safe_chain = index
+            else:
+                report.violations.append(Finding(
+                    file, job, f"step {index + 1}: {ACTION_REPO}@{ref} is not pinned to a 40-character commit SHA"))
+            continue
+        if _is_toolchain(step):
+            last_toolchain = index
+            continue
+        run = step.get("run")
+        if not isinstance(run, str):
+            continue
+        managers = install_commands(run)
+        if not managers:
+            continue
+        label = step.get("name") or f"step {index + 1}"
+        what = ", ".join(managers)
+        if last_safe_chain < 0:
+            report.violations.append(Finding(
+                file, job, f"{label!s} ({what} install) has no {ACTION_REPO}@<sha> step before it"))
+        elif last_safe_chain < last_toolchain:
+            report.violations.append(Finding(
+                file, job,
+                f"{label!s} ({what} install): toolchain setup at step {last_toolchain + 1} runs after the "
+                f"safe-chain step at step {last_safe_chain + 1} and shadows its shims"))
+
+
+def _triggers(doc: dict[str, Any]) -> dict[str, Any]:
+    # PyYAML (YAML 1.1) reads the bare key `on` as boolean True.
+    on = doc.get("on", doc.get(True))
+    if isinstance(on, str):
+        return {on: None}
+    if isinstance(on, list):
+        return {str(t): None for t in on}
+    if isinstance(on, dict):
+        return {str(k): v for k, v in on.items()}
+    return {}
+
+
+def release_only_reason(doc: dict[str, Any], rel_path: str) -> str | None:
+    """Return a skip reason if this is an out-of-scope release/publish/deploy/docker workflow."""
+    triggers = _triggers(doc)
+    if not triggers:
+        return None
+    for name, config in triggers.items():
+        if name in _RELEASE_TRIGGERS:
+            continue
+        if name == "push" and isinstance(config, dict) and config and set(config) <= {"tags", "tags-ignore"}:
+            continue
+        return None
+    name = str(doc.get("name") or "")
+    if _RELEASE_NAME.search(name) or _RELEASE_NAME.search(rel_path):
+        return "release-only workflow (triggers: " + ", ".join(sorted(triggers)) + ")"
+    return None
+
+
+def _musl_container(job: dict[str, Any]) -> str | None:
+    container = job.get("container")
+    image = container.get("image") if isinstance(container, dict) else container
+    if isinstance(image, str) and "alpine" in image.lower():
+        return image
+    return None
+
+
+def audit_workflow(doc: Any, rel_path: str, report: Report) -> None:
+    if not isinstance(doc, dict):
+        report.violations.append(Finding(rel_path, "-", "not a YAML mapping"))
+        return
+    reason = release_only_reason(doc, rel_path)
+    if reason:
+        report.skipped.append(Finding(rel_path, "-", reason))
+        return
+    report.checked.append(rel_path)
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict):
+        return
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        if "uses" in job:
+            report.skipped.append(Finding(rel_path, str(job_id), "calls a reusable workflow; the callee is audited"))
+            continue
+        image = _musl_container(job)
+        if image:
+            report.skipped.append(Finding(
+                rel_path, str(job_id), f"musl container {image}: safe-chain cannot run there (accepted gap)"))
+            continue
+        check_steps(job.get("steps"), rel_path, str(job_id), report)
+
+
+def audit_action(doc: Any, rel_path: str, report: Report) -> None:
+    if not isinstance(doc, dict):
+        report.violations.append(Finding(rel_path, "-", "not a YAML mapping"))
+        return
+    runs = doc.get("runs")
+    if not isinstance(runs, dict) or runs.get("using") != "composite":
+        report.skipped.append(Finding(rel_path, "-", "not a composite action"))
+        return
+    report.checked.append(rel_path)
+    check_steps(runs.get("steps"), rel_path, "(composite)", report)
+
+
+def _is_action_file(path: Path) -> bool:
+    return path.name in ("action.yml", "action.yaml")
+
+
+def discover(root: Path) -> list[Path]:
+    if root.is_file():
+        return [root]
+    files: list[Path] = []
+    workflows = root / ".github" / "workflows"
+    if workflows.is_dir():
+        files += sorted(p for p in workflows.iterdir() if p.is_file() and p.suffix in (".yml", ".yaml"))
+    actions = root / ".github" / "actions"
+    if actions.is_dir():
+        files += sorted(p for p in actions.rglob("action.y*ml") if p.is_file() and _is_action_file(p))
+    return files
+
+
+def audit_paths(paths: list[Path]) -> Report:
+    report = Report()
+    for root in paths:
+        root = root.resolve()
+        base = root.parent if root.is_file() else root
+        for path in discover(root):
+            rel = f"{base.name}/{path.relative_to(base).as_posix()}"
+            try:
+                doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+                report.violations.append(Finding(rel, "-", f"cannot parse: {exc}".splitlines()[0]))
+                continue
+            if _is_action_file(path):
+                audit_action(doc, rel, report)
+            else:
+                audit_workflow(doc, rel, report)
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("paths", nargs="+", type=Path, help="repository roots or workflow/action files")
+    parser.add_argument("--json", action="store_true", help="print the report as JSON")
+    args = parser.parse_args(argv)
+
+    missing = [str(p) for p in args.paths if not p.exists()]
+    if missing:
+        parser.error("no such path: " + ", ".join(missing))
+
+    report = audit_paths(args.paths)
+    if args.json:
+        print(json.dumps({
+            "checked": report.checked,
+            "skipped": [asdict(f) for f in report.skipped],
+            "violations": [asdict(f) for f in report.violations],
+        }, indent=2))
+    else:
+        for f in report.skipped:
+            print(f"SKIP {f.file} [{f.job}]: {f.message}")
+        for f in report.violations:
+            print(f"VIOLATION {f.file} [{f.job}]: {f.message}")
+        print(f"checked={len(report.checked)} skipped={len(report.skipped)} violations={len(report.violations)}")
+    return 1 if report.violations else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

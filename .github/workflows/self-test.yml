@@ -1,0 +1,222 @@
+name: self-test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  npm:
+    name: npm (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-2022, macos-14]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '20'
+
+      - name: Run safe-chain-action
+        id: sc
+        uses: ./
+
+      - name: Assert npm is shimmed, malware is blocked and a clean package installs
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          STATUS: ${{ steps.sc.outputs.status }}
+        run: |
+          [ "$STATUS" = active ] || { echo "::error::expected status 'active', got '$STATUS'"; exit 1; }
+
+          npm_path="$(command -v npm)"
+          echo "npm resolves to: $npm_path"
+          [ "$npm_path" = "$RUNNER_TEMP/safe-chain/shims/npm" ] || { echo "::error::npm does not resolve to the safe-chain shim"; exit 1; }
+
+          proj="$(mktemp -d "$RUNNER_TEMP/npm-proj.XXXXXX")"
+          cd "$proj"
+          npm init -y >/dev/null
+
+          rc=0
+          npm i safe-chain-test >npm-malware.log 2>&1 || rc=$?
+          cat npm-malware.log
+          [ "$rc" -ne 0 ] || { echo "::error::npm i safe-chain-test succeeded; safe-chain must block it"; exit 1; }
+          grep -qi 'malicious' npm-malware.log || { echo "::error::npm i safe-chain-test failed (exit $rc) without a safe-chain malware block"; exit 1; }
+
+          npm i lodash@4.17.21
+          test -f node_modules/lodash/package.json
+
+      - name: Assert npm is shimmed, malware is blocked and a clean package installs (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          STATUS: ${{ steps.sc.outputs.status }}
+        run: |
+          if ($env:STATUS -cne 'active') { Write-Output "::error::expected status 'active', got '$($env:STATUS)'"; exit 1 }
+
+          Get-Command npm -All | Format-Table -AutoSize CommandType, Source | Out-String | Write-Output
+          $npmPath = (Get-Command npm).Source
+          $shim = Join-Path $env:RUNNER_TEMP 'safe-chain\shims\npm.cmd'
+          Write-Output "npm resolves to: $npmPath"
+          if ($npmPath -ne $shim) { Write-Output '::error::npm does not resolve to the safe-chain shim'; exit 1 }
+
+          $proj = Join-Path $env:RUNNER_TEMP ("npm-proj-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $proj | Out-Null
+          Set-Location -LiteralPath $proj
+          npm init -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { Write-Output '::error::npm init failed'; exit 1 }
+
+          $log = npm i safe-chain-test 2>&1 | Out-String
+          $rc = $LASTEXITCODE
+          Write-Output $log
+          if ($rc -eq 0) { Write-Output '::error::npm i safe-chain-test succeeded; safe-chain must block it'; exit 1 }
+          if ($log -notmatch '(?i)malicious') { Write-Output "::error::npm i safe-chain-test failed (exit $rc) without a safe-chain malware block"; exit 1 }
+
+          npm i lodash@4.17.21
+          if ($LASTEXITCODE -ne 0) { Write-Output '::error::npm i lodash@4.17.21 failed'; exit 1 }
+          if (-not (Test-Path -LiteralPath 'node_modules\lodash\package.json')) { Write-Output '::error::lodash was not installed'; exit 1 }
+          exit 0
+
+  pip:
+    name: pip (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run safe-chain-action
+        id: sc
+        uses: ./
+
+      # safe-chain-pi-test has no files on PyPI; safe-chain serves a synthetic index entry for it and
+      # then blocks the download as malware. Without safe-chain pip also fails, but with "No matching
+      # distribution", so the 'malicious' check is what proves the block.
+      - name: Assert pip is shimmed, malware is blocked and a clean package installs
+        shell: bash
+        env:
+          STATUS: ${{ steps.sc.outputs.status }}
+        run: |
+          [ "$STATUS" = active ] || { echo "::error::expected status 'active', got '$STATUS'"; exit 1; }
+
+          pip_path="$(command -v pip)"
+          echo "pip resolves to: $pip_path"
+          [ "$pip_path" = "$RUNNER_TEMP/safe-chain/shims/pip" ] || { echo "::error::pip does not resolve to the safe-chain shim"; exit 1; }
+
+          rc=0
+          pip install safe-chain-pi-test >pip-malware.log 2>&1 || rc=$?
+          cat pip-malware.log
+          [ "$rc" -ne 0 ] || { echo "::error::pip install safe-chain-pi-test succeeded; safe-chain must block it"; exit 1; }
+          grep -qi 'malicious' pip-malware.log || { echo "::error::pip install safe-chain-pi-test failed (exit $rc) without a safe-chain malware block"; exit 1; }
+
+          pip install requests==2.32.3
+          python -c 'import requests; assert requests.__version__ == "2.32.3", requests.__version__'
+
+  alpine:
+    name: alpine container (expects skip)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container:
+      image: node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run safe-chain-action
+        id: sc
+        uses: ./
+
+      - name: Assert the action skipped and left npm alone
+        shell: sh
+        env:
+          STATUS: ${{ steps.sc.outputs.status }}
+        run: |
+          set -eu
+          [ "$STATUS" = unsupported-musl ] || { echo "::error::expected status 'unsupported-musl', got '$STATUS'"; exit 1; }
+          npm_path="$(command -v npm)"
+          echo "npm resolves to: $npm_path"
+          case "$npm_path" in
+            *safe-chain*) echo "::error::npm must not be shimmed when the action skips"; exit 1 ;;
+          esac
+
+  disabled:
+    name: disabled (kill-switch no-op)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '20'
+
+      - name: Run safe-chain-action with enabled=false
+        id: sc
+        uses: ./
+        with:
+          enabled: 'false'
+
+      # npm i safe-chain-test resolves to npm's 0.0.1-security placeholder, which has no install
+      # scripts; --ignore-scripts keeps this leg from running any package code regardless.
+      - name: Assert the action is a no-op
+        shell: bash
+        env:
+          STATUS: ${{ steps.sc.outputs.status }}
+        run: |
+          [ "$STATUS" = disabled ] || { echo "::error::expected status 'disabled', got '$STATUS'"; exit 1; }
+          [ ! -e "$RUNNER_TEMP/safe-chain" ] || { echo "::error::$RUNNER_TEMP/safe-chain exists; the disabled action must not install anything"; exit 1; }
+
+          npm_path="$(command -v npm)"
+          echo "npm resolves to: $npm_path"
+          case "$npm_path" in
+            *safe-chain/shims*) echo "::error::npm resolves to a safe-chain shim although the action is disabled"; exit 1 ;;
+          esac
+
+          proj="$(mktemp -d "$RUNNER_TEMP/npm-proj.XXXXXX")"
+          cd "$proj"
+          npm init -y >/dev/null
+          npm i safe-chain-test --ignore-scripts
+
+  unit-tests:
+    name: tools unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run safe-chain-action
+        uses: ./
+
+      - name: Install tool dependencies
+        run: pip install --require-hashes -r tools/requirements.txt
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tools -p 'test_*.py' -v
