@@ -1,0 +1,303 @@
+name: safe-chain (Dodo Payments)
+description: >-
+  Installs Aikido safe-chain 1.5.30 from a hash-pinned release binary so that npm, yarn, pnpm, bun,
+  pip, uv, poetry and pipx installs in later steps of the job block known malware and packages
+  published less than 48 hours ago.
+author: Dodo Payments
+branding:
+  icon: shield
+  color: green
+
+inputs:
+  enabled:
+    description: >-
+      'true' (the default) installs safe-chain. Any other value turns the action into a no-op.
+      Callers pass the org kill-switch here: vars.SAFE_CHAIN_ENABLED != 'false'.
+    required: false
+    default: 'true'
+  version:
+    description: >-
+      safe-chain release to install. Only 1.5.30 is supported because it is the only release whose
+      binary hashes are pinned in this action; any other value fails the step.
+    required: false
+    default: '1.5.30'
+
+outputs:
+  status:
+    description: >-
+      'active' when safe-chain is installed and its shims are on PATH for the rest of the job;
+      otherwise 'disabled' (enabled is not 'true') or 'unsupported-musl' / 'unsupported-platform'
+      (nothing installed, a warning annotation explains why).
+    value: ${{ steps.install-unix.outputs.status || steps.install-windows.outputs.status || steps.plan-unix.outputs.status || steps.plan-windows.outputs.status }}
+
+runs:
+  using: composite
+  steps:
+    # POSIX sh rather than bash: this step must also run in minimal containers (e.g. Alpine) that
+    # ship without bash, so that they get the "unsupported" warning instead of a failed job.
+    - name: Resolve safe-chain release asset (Linux/macOS)
+      id: plan-unix
+      if: runner.os != 'Windows'
+      shell: sh
+      env:
+        SC_ENABLED: ${{ inputs.enabled }}
+        SC_VERSION: ${{ inputs.version }}
+      run: |
+        set -eu
+        if [ "$SC_ENABLED" != "true" ]; then
+          echo "safe-chain disabled by input/kill-switch"
+          echo "status=disabled" >> "$GITHUB_OUTPUT"
+          echo "install=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ "$SC_VERSION" != "1.5.30" ]; then
+          echo "::error title=safe-chain-action::Unsupported 'version' input. Only safe-chain 1.5.30 is supported: it is the only release whose binary hashes are pinned in this action."
+          exit 1
+        fi
+        if [ "$RUNNER_OS" = "Linux" ] && { [ -f /etc/alpine-release ] || ldd --version 2>&1 | grep -qi musl; }; then
+          echo "::warning title=safe-chain-action::musl libc (e.g. Alpine) detected. safe-chain was NOT installed; package installs in this job are not protected."
+          echo "status=unsupported-musl" >> "$GITHUB_OUTPUT"
+          echo "install=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        # SHA-256 digests of the safe-chain 1.5.30 release assets (GitHub release digests).
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          Linux/X64)   platform=linux-x64;   sha256=3ccb658526091bfc45fbd6a538206ab907944515f3712e32021eb039698a32c8 ;;
+          Linux/ARM64) platform=linux-arm64; sha256=2f42b9a2841ad52ed928b5331fda8ceb44dc9e781b601aca61e3774d8a1b01a4 ;;
+          macOS/X64)   platform=macos-x64;   sha256=491605acde4bd0171e6f2c36b865f8fbc19da75b57e3f0d372932bf5b2e00d2e ;;
+          macOS/ARM64) platform=macos-arm64; sha256=58da7317a3429a46bd8e4b38a03a72b6a61e51864190904056fd61ef6cc77fe0 ;;
+          *)
+            echo "::warning title=safe-chain-action::Unsupported runner $RUNNER_OS/$RUNNER_ARCH. safe-chain was NOT installed; package installs in this job are not protected."
+            echo "status=unsupported-platform" >> "$GITHUB_OUTPUT"
+            echo "install=false" >> "$GITHUB_OUTPUT"
+            exit 0
+            ;;
+        esac
+        {
+          echo "install=true"
+          echo "platform=$platform"
+          echo "asset=safe-chain-$platform"
+          echo "sha256=$sha256"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Resolve safe-chain release asset (Windows)
+      id: plan-windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        SC_ENABLED: ${{ inputs.enabled }}
+        SC_VERSION: ${{ inputs.version }}
+      run: |
+        if ($env:SC_ENABLED -cne 'true') {
+          Write-Output 'safe-chain disabled by input/kill-switch'
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value @('status=disabled', 'install=false')
+          exit 0
+        }
+        if ($env:SC_VERSION -cne '1.5.30') {
+          Write-Output "::error title=safe-chain-action::Unsupported 'version' input. Only safe-chain 1.5.30 is supported: it is the only release whose binary hashes are pinned in this action."
+          exit 1
+        }
+        # SHA-256 digests of the safe-chain 1.5.30 release assets (GitHub release digests).
+        switch -CaseSensitive ($env:RUNNER_ARCH) {
+          'X64'   { $platform = 'win-x64';   $sha256 = '35d844a37ae51ade10d85e2a9021b83f879707052c5432c622af73b450c50e51' }
+          'ARM64' { $platform = 'win-arm64'; $sha256 = '2ed5694e9a63805effbcabb5c3726d0e1803611f7cd011d5e57ef99ed1362c1f' }
+          default {
+            Write-Output "::warning title=safe-chain-action::Unsupported runner Windows/$($env:RUNNER_ARCH). safe-chain was NOT installed; package installs in this job are not protected."
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value @('status=unsupported-platform', 'install=false')
+            exit 0
+          }
+        }
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value @(
+          'install=true',
+          "platform=$platform",
+          "asset=safe-chain-$platform.exe",
+          "sha256=$sha256"
+        )
+
+    # Keeps the verified download for later runs. A restored file is never trusted: the install
+    # steps below re-check its SHA-256 before anything is executed.
+    - name: Cache safe-chain download
+      if: steps.plan-unix.outputs.install == 'true' || steps.plan-windows.outputs.install == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      env:
+        SEGMENT_DOWNLOAD_TIMEOUT_MINS: '3'
+      with:
+        path: ${{ runner.temp }}/safe-chain-dl
+        key: safe-chain-1.5.30-${{ steps.plan-unix.outputs.platform || steps.plan-windows.outputs.platform }}
+
+    - name: Install safe-chain (Linux/macOS)
+      id: install-unix
+      if: runner.os != 'Windows' && steps.plan-unix.outputs.install == 'true'
+      shell: sh
+      env:
+        SC_TEMP: ${{ runner.temp }}
+        SC_ASSET: ${{ steps.plan-unix.outputs.asset }}
+        SC_SHA256: ${{ steps.plan-unix.outputs.sha256 }}
+      run: |
+        set -eu
+        dl_dir="$SC_TEMP/safe-chain-dl"
+        file="$dl_dir/$SC_ASSET"
+        base="$SC_TEMP/safe-chain"
+        bin="$base/bin/safe-chain"
+        url="https://github.com/AikidoSec/safe-chain/releases/download/1.5.30/$SC_ASSET"
+
+        skip() {
+          echo "::warning title=safe-chain-action::$1 safe-chain was NOT installed; package installs in this job are not protected."
+          echo "status=unsupported-platform" >> "$GITHUB_OUTPUT"
+          exit 0
+        }
+        # Leaves nothing behind that the cache post-step could save.
+        discard_download() {
+          rm -f "$file" "$file.part"
+          rmdir "$dl_dir" 2>/dev/null || true
+        }
+        sha256_of() {
+          if command -v sha256sum >/dev/null 2>&1; then
+            sum="$(sha256sum "$1")"
+          else
+            sum="$(shasum -a 256 "$1")"
+          fi
+          printf '%s\n' "${sum%% *}"
+        }
+
+        command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 \
+          || skip "Neither sha256sum nor shasum is available to verify the safe-chain binary."
+
+        # A cached file that fails the hash check is treated as a cache miss: it is never executed,
+        # and re-downloading keeps one bad (immutable) cache entry from failing every later job.
+        if [ -f "$file" ]; then
+          cached="$(sha256_of "$file")"
+          if [ "$cached" = "$SC_SHA256" ]; then
+            echo "Using cached $SC_ASSET"
+          else
+            echo "::warning title=safe-chain-action::Cached $SC_ASSET has SHA-256 $cached, expected $SC_SHA256. Discarding it and downloading again; delete the safe-chain-1.5.30-* cache entry and investigate."
+            rm -f "$file"
+          fi
+        fi
+        if [ ! -f "$file" ]; then
+          command -v curl >/dev/null 2>&1 || skip "curl is not available to download safe-chain."
+          mkdir -p "$dl_dir"
+          echo "Downloading $url"
+          if ! curl -fsSL --retry 5 --retry-all-errors --max-time 180 -o "$file.part" "$url"; then
+            discard_download
+            echo "::error title=safe-chain-action::Could not download $url."
+            exit 1
+          fi
+          mv -f "$file.part" "$file"
+        fi
+
+        # Verify before anything is executed; at this point a mismatch can only be a fresh download.
+        actual="$(sha256_of "$file")"
+        if [ "$actual" != "$SC_SHA256" ]; then
+          discard_download
+          echo "::error title=safe-chain-action::SHA-256 mismatch for freshly downloaded $SC_ASSET (expected $SC_SHA256, got $actual). Refusing to install."
+          exit 1
+        fi
+        echo "SHA-256 verified: $actual"
+
+        # safe-chain derives its base directory from the binary's location (<base>/bin/safe-chain):
+        # config.json, shims/ and certs/ all live under <base>.
+        mkdir -p "$base/bin"
+        cp "$file" "$bin"
+        chmod 0755 "$bin"
+        printf '%s\n' '{"_managedBy":"dodopayments/safe-chain-action","npm":{"minimumPackageAgeExclusions":["@dodopayments/*","dodopayments"]},"pip":{"minimumPackageAgeExclusions":["dodopayments"]}}' > "$base/config.json"
+
+        # Creates <base>/shims and appends <base>/shims and <base>/bin to GITHUB_PATH.
+        "$bin" setup-ci
+        if [ ! -x "$base/shims/npm" ]; then
+          echo "::error title=safe-chain-action::safe-chain setup-ci did not create its shims in $base/shims."
+          exit 1
+        fi
+
+        echo "status=active" >> "$GITHUB_OUTPUT"
+        echo "::notice::safe-chain 1.5.30 active: malware and packages younger than 48h are blocked; exempt with a .aikido file (see README: https://github.com/dodopayments/safe-chain-action#exemptions)"
+
+    - name: Install safe-chain (Windows)
+      id: install-windows
+      if: runner.os == 'Windows' && steps.plan-windows.outputs.install == 'true'
+      shell: pwsh
+      env:
+        SC_TEMP: ${{ runner.temp }}
+        SC_ASSET: ${{ steps.plan-windows.outputs.asset }}
+        SC_SHA256: ${{ steps.plan-windows.outputs.sha256 }}
+      run: |
+        $ProgressPreference = 'SilentlyContinue'
+        $dlDir = Join-Path $env:SC_TEMP 'safe-chain-dl'
+        $file = Join-Path $dlDir $env:SC_ASSET
+        $part = "$file.part"
+        $base = Join-Path $env:SC_TEMP 'safe-chain'
+        $binDir = Join-Path $base 'bin'
+        $bin = Join-Path $binDir 'safe-chain.exe'
+        $url = "https://github.com/AikidoSec/safe-chain/releases/download/1.5.30/$($env:SC_ASSET)"
+
+        # Leaves nothing behind that the cache post-step could save.
+        function Remove-Download {
+          Remove-Item -LiteralPath $file, $part -Force -ErrorAction SilentlyContinue
+          if ((Test-Path -LiteralPath $dlDir) -and -not (Get-ChildItem -LiteralPath $dlDir -Force)) {
+            Remove-Item -LiteralPath $dlDir -Force -ErrorAction SilentlyContinue
+          }
+        }
+
+        # A cached file that fails the hash check is treated as a cache miss: it is never executed,
+        # and re-downloading keeps one bad (immutable) cache entry from failing every later job.
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+          $cached = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($cached -ceq $env:SC_SHA256) {
+            Write-Output "Using cached $($env:SC_ASSET)"
+          } else {
+            Write-Output "::warning title=safe-chain-action::Cached $($env:SC_ASSET) has SHA-256 $cached, expected $($env:SC_SHA256). Discarding it and downloading again; delete the safe-chain-1.5.30-* cache entry and investigate."
+            Remove-Item -LiteralPath $file -Force
+          }
+        }
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+          $downloaded = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Write-Output "Downloading $url (attempt $attempt of 3)"
+              Invoke-WebRequest -Uri $url -OutFile $part -UseBasicParsing -TimeoutSec 180
+              $downloaded = $true
+              break
+            } catch {
+              Write-Output "Download attempt $attempt failed: $($_.Exception.Message)"
+              Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+              if ($attempt -lt 3) { Start-Sleep -Seconds (5 * $attempt) }
+            }
+          }
+          if (-not $downloaded) {
+            Remove-Download
+            Write-Output "::error title=safe-chain-action::Could not download $url after 3 attempts."
+            exit 1
+          }
+          Move-Item -LiteralPath $part -Destination $file -Force
+        }
+
+        # Verify before anything is executed; at this point a mismatch can only be a fresh download.
+        $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -cne $env:SC_SHA256) {
+          Remove-Download
+          Write-Output "::error title=safe-chain-action::SHA-256 mismatch for freshly downloaded $($env:SC_ASSET) (expected $($env:SC_SHA256), got $actual). Refusing to install."
+          exit 1
+        }
+        Write-Output "SHA-256 verified: $actual"
+
+        # safe-chain derives its base directory from the binary's location (<base>\bin\safe-chain.exe):
+        # config.json, shims\ and certs\ all live under <base>.
+        New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+        Copy-Item -LiteralPath $file -Destination $bin -Force
+        $config = '{"_managedBy":"dodopayments/safe-chain-action","npm":{"minimumPackageAgeExclusions":["@dodopayments/*","dodopayments"]},"pip":{"minimumPackageAgeExclusions":["dodopayments"]}}'
+        [System.IO.File]::WriteAllText((Join-Path $base 'config.json'), $config + "`n")
+
+        # Creates <base>\shims (.cmd shims) and appends <base>\shims and <base>\bin to GITHUB_PATH.
+        & $bin setup-ci
+        if ($LASTEXITCODE -ne 0) {
+          Write-Output "::error title=safe-chain-action::safe-chain setup-ci failed with exit code $LASTEXITCODE."
+          exit 1
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $base 'shims\npm.cmd') -PathType Leaf)) {
+          Write-Output "::error title=safe-chain-action::safe-chain setup-ci did not create its shims in $(Join-Path $base 'shims')."
+          exit 1
+        }
+
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'status=active'
+        Write-Output '::notice::safe-chain 1.5.30 active: malware and packages younger than 48h are blocked; exempt with a .aikido file (see README: https://github.com/dodopayments/safe-chain-action#exemptions)'
