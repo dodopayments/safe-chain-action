@@ -60,6 +60,10 @@ class InstallCommandTest(unittest.TestCase):
             ("uv --directory tool sync", "uv"), ("uv --directory sync sync", "uv"),
             ("pip --target pip install x", "pip"), ("pnpm --dir i install", "pnpm"),
             ("npm --silent install", "npm"),
+            ("npx --yes agnix@1.0.0 .", "npx"), ("npx prettier --check .", "npx"), ("bunx tsc", "npx"),
+            ("pnpx vitest", "npx"), ("uvx ruff check", "npx"), ("pnpm dlx create-app", "npx"),
+            ("yarn dlx eslint", "npx"), ("npm exec -- eslint", "npx"), ("bun x tsc", "npx"),
+            ("uv tool run ruff", "npx"), ("pipx run black .", "npx"),
         ]:
             with self.subTest(script=script):
                 self.assertFinds(script, manager)
@@ -67,10 +71,11 @@ class InstallCommandTest(unittest.TestCase):
     def test_ignores_non_install_commands(self) -> None:
         for script in [
             "npm run build", "npm test", "npm --silent run lint", "yarn build", "yarn test --ci",
-            "pnpm run i18n", "bun run build", "bunx tsc", "pip list", "pip freeze", "uv run pytest",
+            "pnpm run i18n", "bun run build", "pip list", "pip freeze", "uv run pytest",
             "# npm ci", "echo done", "npm-install-helper", "mynpm ci",
             "yarn --version", "yarn -v", "yarn --help", "yarn -h", "yarn --version && node -v",
             "pip --version", "uv --version", "uv --directory web run pytest",
+            "npxyz", "bun xyz", "pipx list",
         ]:
             with self.subTest(script=script):
                 self.assertNone(script)
@@ -103,6 +108,19 @@ class WorkflowAuditTest(unittest.TestCase):
             - run: npm ci
             - uses: {SC}
         """)})
+        self.assertEqual(len(report.violations), 1)
+
+    def test_release_only_job_is_skipped(self) -> None:
+        report = run_audit({".github/workflows/ci.yml": workflow("""
+            - run: npm ci
+        """, on="[push, release]", extra_job="    if: github.event_name == 'release'\n")})
+        self.assertEqual(report.violations, [])
+        self.assertIn("release-only job", report.skipped[0].message)
+
+    def test_job_running_on_other_events_is_checked(self) -> None:
+        report = run_audit({".github/workflows/ci.yml": workflow("""
+            - run: npm ci
+        """, on="[push, release]", extra_job="    if: github.event_name == 'release' || github.event_name == 'push'\n")})
         self.assertEqual(len(report.violations), 1)
 
     def test_toolchain_after_action_is_violation(self) -> None:

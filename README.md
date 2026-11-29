@@ -145,9 +145,11 @@ They match the digests GitHub publishes for the (immutable) 1.5.30 release.
 ## Audit tool
 
 `tools/audit.py` checks that every job (or local composite action) running an install command
-has a SHA-pinned `dodopayments/safe-chain-action` step after the last toolchain setup step and
-before the install. Release-only workflows, reusable-workflow callers and Alpine container jobs
-are listed as skipped with a reason.
+or a download-and-run command (`npx`, `pnpx`, `bunx`, `uvx`, `pnpm`/`yarn dlx`, `npm exec`,
+`uv tool run`, `pipx run`) has a SHA-pinned `dodopayments/safe-chain-action` step after the last
+toolchain setup step and before the install. Release-only workflows, jobs gated on
+`if: github.event_name == 'release'`, reusable-workflow callers and Alpine container jobs are
+listed as skipped with a reason.
 
 ```sh
 pip install --require-hashes -r tools/requirements.txt

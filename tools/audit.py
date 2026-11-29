@@ -65,6 +65,12 @@ INSTALL_PATTERNS = [
         + _END, re.M)),
     ("pipx", re.compile(_CMD_START + r"pipx\s+" + _OPTS + r"install" + _END, re.M)),
     ("poetry", re.compile(_CMD_START + r"poetry\s+" + _OPTS + r"(?:install|add)" + _END, re.M)),
+    # Download-and-run commands fetch packages from the registry too.
+    ("npx", re.compile(_CMD_START + r"(?:npx|pnpx|bunx|uvx)" + _END, re.M)),
+    ("npx", re.compile(_CMD_START + r"(?:pnpm|yarn)\s+" + _OPTS + r"dlx" + _END, re.M)),
+    ("npx", re.compile(_CMD_START + r"npm\s+" + _OPTS + r"exec" + _END, re.M)),
+    ("npx", re.compile(_CMD_START + r"bun\s+" + _OPTS + r"x" + _END, re.M)),
+    ("npx", re.compile(_CMD_START + r"(?:uv\s+" + _OPTS + r"tool|pipx)\s+" + _OPTS + r"run" + _END, re.M)),
 ]
 
 # `if:` values that do not make a step conditional on anything but earlier steps' success.
@@ -252,6 +258,18 @@ def release_only_reason(doc: dict[str, Any], rel_path: str) -> str | None:
     return None
 
 
+# A job `if:` that runs the job only for `release` events: out of scope like release-only workflows.
+_RELEASE_JOB_IF = re.compile(
+    r"^\s*(?:\$\{\{)?\s*github\.event_name\s*==\s*'release'\s*(?:\}\})?\s*$")
+
+
+def release_job_reason(job: dict[str, Any]) -> str | None:
+    cond = job.get("if")
+    if isinstance(cond, str) and _RELEASE_JOB_IF.match(cond):
+        return "release-only job (if: github.event_name == 'release')"
+    return None
+
+
 def _musl_container(job: dict[str, Any]) -> str | None:
     container = job.get("container")
     image = container.get("image") if isinstance(container, dict) else container
@@ -277,6 +295,10 @@ def audit_workflow(doc: Any, rel_path: str, report: Report) -> None:
             continue
         if "uses" in job:
             report.skipped.append(Finding(rel_path, str(job_id), "calls a reusable workflow; the callee is audited"))
+            continue
+        reason = release_job_reason(job)
+        if reason:
+            report.skipped.append(Finding(rel_path, str(job_id), reason))
             continue
         image = _musl_container(job)
         if image:
