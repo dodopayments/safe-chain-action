@@ -86,7 +86,7 @@ _ENABLED_ON = {"true"}
 # scope for the rollout (release/publish/deploy/docker workflows, follow-up wave R). Branch pushes
 # count: a deploy-on-merge workflow must not be blocked by the 48h rule after the PR merged. A
 # workflow that also runs on pull_request is checked.
-_RELEASE_TRIGGERS = {"release", "workflow_dispatch", "schedule", "workflow_run"}
+_RELEASE_TRIGGERS = {"release", "workflow_dispatch", "schedule", "workflow_run", "workflow_call"}
 _RELEASE_NAME = re.compile(r"release|publish|deploy|docker", re.IGNORECASE)
 
 

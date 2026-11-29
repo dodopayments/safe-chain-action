@@ -258,7 +258,8 @@ class WorkflowAuditTest(unittest.TestCase):
         self.assertEqual(report.violations, [])
 
     def test_release_only_workflow_is_skipped(self) -> None:
-        for on in ("release", "workflow_dispatch", "{push: {tags: ['v*']}}", "[release, workflow_dispatch]"):
+        for on in ("release", "workflow_dispatch", "{push: {tags: ['v*']}}", "[release, workflow_dispatch]",
+                   "workflow_call"):
             with self.subTest(on=on):
                 report = run_audit({".github/workflows/publish.yml": workflow("- run: npm ci", on=on)})
                 self.assertEqual(report.violations, [])
