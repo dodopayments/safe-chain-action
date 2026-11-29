@@ -65,6 +65,13 @@ INSTALL_PATTERNS = [
         + _END, re.M)),
     ("pipx", re.compile(_CMD_START + r"pipx\s+" + _OPTS + r"install" + _END, re.M)),
     ("poetry", re.compile(_CMD_START + r"poetry\s+" + _OPTS + r"(?:install|add)" + _END, re.M)),
+    # Download-and-run commands fetch packages from the registry too.
+    ("npx", re.compile(_CMD_START + r"(?:npx|pnpx)(?!\s+(?:--no-install|--no|--version|--help|-v|-h)" + _END + r")" + _END, re.M)),
+    ("npx", re.compile(_CMD_START + r"(?:bunx|uvx)(?!\s+(?:--version|--help|-h)" + _END + r")" + _END, re.M)),
+    ("npx", re.compile(_CMD_START + r"(?:pnpm|yarn)\s+" + _OPTS + r"dlx" + _END, re.M)),
+    ("npx", re.compile(_CMD_START + r"npm\s+" + _OPTS + r"exec" + _END, re.M)),
+    ("npx", re.compile(_CMD_START + r"bun\s+" + _OPTS + r"x" + _END, re.M)),
+    ("npx", re.compile(_CMD_START + r"(?:uv\s+" + _OPTS + r"tool|pipx)\s+" + _OPTS + r"run" + _END, re.M)),
 ]
 
 # `if:` values that do not make a step conditional on anything but earlier steps' success.
@@ -77,9 +84,11 @@ _STATUS_OVERRIDE = re.compile(r"\b(?:always|failure|cancelled)\s*\(\s*\)")
 _ENABLED_ON = {"true"}
 
 # Workflows whose only triggers are these, and whose name or path matches _RELEASE_NAME, are out of
-# scope for the rollout (release/publish/deploy/docker workflows, follow-up wave R).
-_RELEASE_TRIGGERS = {"release", "workflow_dispatch", "schedule"}
-_RELEASE_NAME = re.compile(r"release|publish|deploy|docker", re.IGNORECASE)
+# scope for the rollout (release/publish/deploy/docker workflows, follow-up wave R). Branch pushes
+# count: a deploy-on-merge workflow must not be blocked by the 48h rule after the PR merged. A
+# workflow that also runs on pull_request is checked.
+_RELEASE_TRIGGERS = {"release", "workflow_dispatch", "schedule", "workflow_run"}
+_RELEASE_NAME = re.compile(r"release|publish|deploy|docker|rollback", re.IGNORECASE)
 
 
 @dataclass
@@ -160,10 +169,50 @@ def _safe_chain_gap(step: dict[str, Any]) -> str | None:
     return None
 
 
-def check_steps(steps: Any, file: str, job: str, report: Report) -> None:
-    """Check one job's (or composite action's) steps and record violations."""
+def _local_action_steps(step: dict[str, Any], local: dict[str, list[Any]]) -> list[Any] | None:
+    uses = step.get("uses")
+    if not isinstance(uses, str) or not uses.startswith("./"):
+        return None
+    return local.get(uses.strip().rstrip("/"))
+
+
+def _covers(steps: list[Any], local: dict[str, list[Any]],
+            seen: frozenset[str] = frozenset()) -> tuple[bool, bool]:
+    """(sets up a toolchain, ends with safe-chain active) for a list of steps.
+
+    Local composite actions are followed recursively (cycles stop the walk). A local step with
+    continue-on-error, or with an `if:`, gets no safe-chain credit: it may not have protected anything.
+    """
+    toolchain, safe = -1.0, -1.0
+    for i, s in enumerate(steps):
+        if not isinstance(s, dict):
+            continue
+        if _is_toolchain(s):
+            toolchain = i
+        ref = _safe_chain_ref(s)
+        if ref and _SHA.match(ref) and not _safe_chain_gap(s) and not _condition(s):
+            safe = i
+        inner = _local_action_steps(s, local)
+        uses = str(s.get("uses", "")).strip().rstrip("/")
+        if inner is not None and uses not in seen:
+            t, c = _covers(inner, local, seen | {uses})
+            if t:
+                toolchain = i
+            if c and not _safe_chain_gap(s) and not _condition(s):
+                safe = i + 0.5  # after the action's own toolchain setup
+    return toolchain >= 0, safe >= 0 and safe > toolchain
+
+
+def check_steps(steps: Any, file: str, job: str, report: Report,
+                local: dict[str, list[Any]] | None = None) -> None:
+    """Check one job's (or composite action's) steps and record violations.
+
+    `local` maps `./path` of the repo's composite actions to their steps: a step using one counts
+    as a toolchain step if the action sets one up, and as a safe-chain step if it ends with one.
+    """
     if not isinstance(steps, list):
         return
+    local = local or {}
     last_toolchain = -1
     last_safe_chain = -1  # index of the latest SHA-pinned safe-chain step seen so far
     safe_chain_condition = ""  # its normalised `if:`; '' when it runs whenever earlier steps succeeded
@@ -190,6 +239,13 @@ def check_steps(steps: Any, file: str, job: str, report: Report) -> None:
             continue
         if _is_toolchain(step):
             last_toolchain = index
+            continue
+        if _local_action_steps(step, local) is not None:
+            toolchain, safe = _covers([step], local)
+            if toolchain:
+                last_toolchain = index
+            if safe:
+                last_safe_chain, safe_chain_condition, safe_chain_always = index, "", False
             continue
         run = step.get("run")
         if not isinstance(run, str):
@@ -235,20 +291,35 @@ def _triggers(doc: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def release_only_reason(doc: dict[str, Any], rel_path: str) -> str | None:
-    """Return a skip reason if this is an out-of-scope release/publish/deploy/docker workflow."""
+def release_only_reason(doc: dict[str, Any], rel_path: str, release_callers_only: bool = False) -> str | None:
+    """Return a skip reason if this is an out-of-scope release/publish/deploy/docker workflow.
+
+    `workflow_call` counts as a release trigger only when every caller in the repo is release-only.
+    """
     triggers = _triggers(doc)
     if not triggers:
         return None
     for name, config in triggers.items():
-        if name in _RELEASE_TRIGGERS:
+        if name in _RELEASE_TRIGGERS or (name == "workflow_call" and release_callers_only):
             continue
-        if name == "push" and isinstance(config, dict) and config and set(config) <= {"tags", "tags-ignore"}:
+        if name == "push":
             continue
         return None
     name = str(doc.get("name") or "")
     if _RELEASE_NAME.search(name) or _RELEASE_NAME.search(rel_path):
         return "release-only workflow (triggers: " + ", ".join(sorted(triggers)) + ")"
+    return None
+
+
+# A job `if:` that runs the job only for `release` events: out of scope like release-only workflows.
+_RELEASE_JOB_IF = re.compile(
+    r"^\s*(?:\$\{\{)?\s*github\.event_name\s*==\s*'release'\s*(?:\}\})?\s*$")
+
+
+def release_job_reason(job: dict[str, Any]) -> str | None:
+    cond = job.get("if")
+    if isinstance(cond, str) and _RELEASE_JOB_IF.match(cond):
+        return "release-only job (if: github.event_name == 'release')"
     return None
 
 
@@ -260,11 +331,12 @@ def _musl_container(job: dict[str, Any]) -> str | None:
     return None
 
 
-def audit_workflow(doc: Any, rel_path: str, report: Report) -> None:
+def audit_workflow(doc: Any, rel_path: str, report: Report, local: dict[str, list[Any]] | None = None,
+                   release_callers_only: bool = False) -> None:
     if not isinstance(doc, dict):
         report.violations.append(Finding(rel_path, "-", "not a YAML mapping"))
         return
-    reason = release_only_reason(doc, rel_path)
+    reason = release_only_reason(doc, rel_path, release_callers_only)
     if reason:
         report.skipped.append(Finding(rel_path, "-", reason))
         return
@@ -278,15 +350,19 @@ def audit_workflow(doc: Any, rel_path: str, report: Report) -> None:
         if "uses" in job:
             report.skipped.append(Finding(rel_path, str(job_id), "calls a reusable workflow; the callee is audited"))
             continue
+        reason = release_job_reason(job)
+        if reason:
+            report.skipped.append(Finding(rel_path, str(job_id), reason))
+            continue
         image = _musl_container(job)
         if image:
             report.skipped.append(Finding(
                 rel_path, str(job_id), f"musl container {image}: safe-chain cannot run there (accepted gap)"))
             continue
-        check_steps(job.get("steps"), rel_path, str(job_id), report)
+        check_steps(job.get("steps"), rel_path, str(job_id), report, local)
 
 
-def audit_action(doc: Any, rel_path: str, report: Report) -> None:
+def audit_action(doc: Any, rel_path: str, report: Report, local: dict[str, list[Any]] | None = None) -> None:
     if not isinstance(doc, dict):
         report.violations.append(Finding(rel_path, "-", "not a YAML mapping"))
         return
@@ -295,7 +371,7 @@ def audit_action(doc: Any, rel_path: str, report: Report) -> None:
         report.skipped.append(Finding(rel_path, "-", "not a composite action"))
         return
     report.checked.append(rel_path)
-    check_steps(runs.get("steps"), rel_path, "(composite)", report)
+    check_steps(runs.get("steps"), rel_path, "(composite)", report, local)
 
 
 def _is_action_file(path: Path) -> bool:
@@ -315,11 +391,66 @@ def discover(root: Path) -> list[Path]:
     return files
 
 
+def load_local_actions(root: Path) -> dict[str, list[Any]]:
+    """`./<dir>` -> steps of each local composite action under .github/actions."""
+    local: dict[str, list[Any]] = {}
+    actions = root / ".github" / "actions"
+    if not actions.is_dir():
+        return local
+    for path in actions.rglob("action.y*ml"):
+        if not _is_action_file(path):
+            continue
+        try:
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            continue
+        runs = doc.get("runs") if isinstance(doc, dict) else None
+        if isinstance(runs, dict) and runs.get("using") == "composite" and isinstance(runs.get("steps"), list):
+            local["./" + path.parent.relative_to(root).as_posix()] = runs["steps"]
+    return local
+
+
+def release_only_callees(root: Path) -> set[str]:
+    """`.github/workflows/<file>` reusable workflows whose callers in this repo are all release-only.
+
+    Resolved to a fixpoint, so release status carries through chains of reusable workflows.
+    """
+    workflows = root / ".github" / "workflows"
+    if not workflows.is_dir():
+        return set()
+    docs: dict[str, dict[str, Any]] = {}
+    for path in workflows.iterdir():
+        if path.suffix not in (".yml", ".yaml"):
+            continue
+        try:
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            continue
+        if isinstance(doc, dict) and isinstance(doc.get("jobs"), dict):
+            docs[f".github/workflows/{path.name}"] = doc
+    release: set[str] = set()
+    while True:
+        callers: dict[str, list[bool]] = {}
+        for rel, doc in docs.items():
+            whole = release_only_reason(doc, rel, rel in release) is not None
+            for job in doc["jobs"].values():
+                uses = job.get("uses") if isinstance(job, dict) else None
+                if isinstance(uses, str) and uses.startswith("./.github/workflows/"):
+                    callee = uses[2:].split("@", 1)[0]
+                    callers.setdefault(callee, []).append(whole or release_job_reason(job) is not None)
+        found = {callee for callee, flags in callers.items() if all(flags)}
+        if found == release:
+            return release
+        release = found
+
+
 def audit_paths(paths: list[Path]) -> Report:
     report = Report()
     for root in paths:
         root = root.resolve()
         base = root.parent if root.is_file() else root
+        local = {} if root.is_file() else load_local_actions(root)
+        release_callees = set() if root.is_file() else release_only_callees(root)
         for path in discover(root):
             rel = f"{base.name}/{path.relative_to(base).as_posix()}"
             try:
@@ -328,9 +459,10 @@ def audit_paths(paths: list[Path]) -> Report:
                 report.violations.append(Finding(rel, "-", f"cannot parse: {exc}".splitlines()[0]))
                 continue
             if _is_action_file(path):
-                audit_action(doc, rel, report)
+                audit_action(doc, rel, report, local)
             else:
-                audit_workflow(doc, rel, report)
+                rel_in_repo = path.relative_to(root).as_posix() if not root.is_file() else ""
+                audit_workflow(doc, rel, report, local, rel_in_repo in release_callees)
     return report
 
 

@@ -145,9 +145,15 @@ They match the digests GitHub publishes for the (immutable) 1.5.30 release.
 ## Audit tool
 
 `tools/audit.py` checks that every job (or local composite action) running an install command
-has a SHA-pinned `dodopayments/safe-chain-action` step after the last toolchain setup step and
-before the install. Release-only workflows, reusable-workflow callers and Alpine container jobs
-are listed as skipped with a reason.
+or a download-and-run command (`npx`, `pnpx`, `bunx`, `uvx`, `pnpm`/`yarn dlx`, `npm exec`,
+`uv tool run`, `pipx run`) has a SHA-pinned `dodopayments/safe-chain-action` step after the last
+toolchain setup step and before the install. Release-only workflows, jobs gated on
+`if: github.event_name == 'release'`, reusable-workflow callers and Alpine container jobs are
+listed as skipped with a reason. A step using a local composite action (`uses: ./...`) counts as
+the toolchain setup and/or safe-chain step that action contains. A workflow named like release/publish/deploy/docker/rollback counts as
+release-only when it has no `pull_request` trigger (for example deploy on push to main): the 48h
+rule must not block a deploy after the change already merged. A reusable (`workflow_call`) workflow is release-only when
+every caller in the repo is.
 
 ```sh
 pip install --require-hashes -r tools/requirements.txt

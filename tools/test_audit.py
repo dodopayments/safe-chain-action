@@ -60,6 +60,11 @@ class InstallCommandTest(unittest.TestCase):
             ("uv --directory tool sync", "uv"), ("uv --directory sync sync", "uv"),
             ("pip --target pip install x", "pip"), ("pnpm --dir i install", "pnpm"),
             ("npm --silent install", "npm"),
+            ("npx --yes agnix@1.0.0 .", "npx"), ("npx prettier --check .", "npx"), ("bunx tsc", "npx"),
+            ("pnpx vitest", "npx"), ("uvx ruff check", "npx"), ("pnpm dlx create-app", "npx"),
+            ("yarn dlx eslint", "npx"), ("npm exec -- eslint", "npx"), ("bun x tsc", "npx"),
+            ("uv tool run ruff", "npx"), ("pipx run black .", "npx"),
+            ("uvx -v ruff check", "npx"), ("bunx -v tsc", "npx"),
         ]:
             with self.subTest(script=script):
                 self.assertFinds(script, manager)
@@ -67,10 +72,12 @@ class InstallCommandTest(unittest.TestCase):
     def test_ignores_non_install_commands(self) -> None:
         for script in [
             "npm run build", "npm test", "npm --silent run lint", "yarn build", "yarn test --ci",
-            "pnpm run i18n", "bun run build", "bunx tsc", "pip list", "pip freeze", "uv run pytest",
+            "pnpm run i18n", "bun run build", "pip list", "pip freeze", "uv run pytest",
             "# npm ci", "echo done", "npm-install-helper", "mynpm ci",
             "yarn --version", "yarn -v", "yarn --help", "yarn -h", "yarn --version && node -v",
             "pip --version", "uv --version", "uv --directory web run pytest",
+            "npxyz", "bun xyz", "pipx list", "npx --version", "npx -v", "uvx --help", "bunx -h",
+            "npx --no-install nango compile", "npx --no tsc",
         ]:
             with self.subTest(script=script):
                 self.assertNone(script)
@@ -103,6 +110,19 @@ class WorkflowAuditTest(unittest.TestCase):
             - run: npm ci
             - uses: {SC}
         """)})
+        self.assertEqual(len(report.violations), 1)
+
+    def test_release_only_job_is_skipped(self) -> None:
+        report = run_audit({".github/workflows/ci.yml": workflow("""
+            - run: npm ci
+        """, on="[push, release]", extra_job="    if: github.event_name == 'release'\n")})
+        self.assertEqual(report.violations, [])
+        self.assertIn("release-only job", report.skipped[0].message)
+
+    def test_job_running_on_other_events_is_checked(self) -> None:
+        report = run_audit({".github/workflows/ci.yml": workflow("""
+            - run: npm ci
+        """, on="[push, release]", extra_job="    if: github.event_name == 'release' || github.event_name == 'push'\n")})
         self.assertEqual(len(report.violations), 1)
 
     def test_toolchain_after_action_is_violation(self) -> None:
@@ -254,9 +274,107 @@ class WorkflowAuditTest(unittest.TestCase):
         report = run_audit({".github/workflows/sync.yml": workflow("- run: bun install", on="workflow_dispatch")})
         self.assertEqual(len(report.violations), 1)
 
-    def test_push_with_branches_is_not_release_only(self) -> None:
+    def test_deploy_on_branch_push_is_skipped(self) -> None:
         report = run_audit({".github/workflows/deploy.yml": workflow(
-            "- run: npm ci", on="{push: {branches: [main], tags: ['v*']}}")})
+            "- run: npm ci", on="{push: {branches: [main], tags: ['v*']}, workflow_dispatch: {}}")})
+        self.assertEqual(report.violations, [])
+        self.assertEqual(len(report.skipped), 1)
+
+    def test_deploy_that_also_builds_pull_requests_is_checked(self) -> None:
+        report = run_audit({".github/workflows/deploy.yml": workflow(
+            "- run: npm ci", on="{push: {branches: [main]}, pull_request: {}}")})
+        self.assertEqual(len(report.violations), 1)
+
+    def test_ci_on_branch_push_is_checked(self) -> None:
+        report = run_audit({".github/workflows/ci.yml": workflow("- run: npm ci", on="push")})
+        self.assertEqual(len(report.violations), 1)
+
+    def test_local_action_with_safe_chain_covers_job(self) -> None:
+        action = f"""
+            runs:
+              using: composite
+              steps:
+                - uses: actions/setup-node@v4
+                - uses: {SC}
+                - run: npm ci
+                  shell: bash
+        """
+        report = run_audit({
+            ".github/actions/setup-deps/action.yml": action,
+            ".github/workflows/ci.yml": workflow("""
+                - uses: actions/checkout@v4
+                - uses: ./.github/actions/setup-deps
+                - run: npx vitest run
+            """)})
+        self.assertEqual(report.violations, [])
+
+    def test_local_toolchain_action_after_safe_chain_shadows_it(self) -> None:
+        action = """
+            runs:
+              using: composite
+              steps:
+                - uses: actions/setup-node@v4
+        """
+        report = run_audit({
+            ".github/actions/node/action.yml": action,
+            ".github/workflows/ci.yml": workflow(f"""
+                - uses: {SC}
+                - uses: ./.github/actions/node
+                - run: npm ci
+            """)})
+        self.assertEqual(len(report.violations), 1)
+        self.assertIn("shadows its shims", report.violations[0].message)
+
+    def test_reusable_workflow_called_only_from_release_is_skipped(self) -> None:
+        caller = "name: release\non: release\njobs:\n  d:\n    uses: ./.github/workflows/deploy-target.yml\n"
+        report = run_audit({
+            ".github/workflows/release.yml": caller,
+            ".github/workflows/deploy-target.yml": workflow("- run: npm ci", on="workflow_call")})
+        self.assertEqual(report.violations, [])
+
+    def test_release_status_carries_through_nested_reusable_workflows(self) -> None:
+        call = "name: {n}\non: {on}\njobs:\n  d:\n    uses: ./.github/workflows/{t}\n"
+        report = run_audit({
+            ".github/workflows/release.yml": call.format(n="release", on="release", t="deploy-middle.yml"),
+            ".github/workflows/deploy-middle.yml": call.format(n="middle", on="workflow_call", t="deploy-target.yml"),
+            ".github/workflows/deploy-target.yml": workflow("- run: npm ci", on="workflow_call")})
+        self.assertEqual(report.violations, [])
+
+    def test_reusable_workflow_called_from_pull_request_is_checked(self) -> None:
+        pr = "name: ci\non: pull_request\njobs:\n  d:\n    uses: ./.github/workflows/docker-build.yml\n"
+        report = run_audit({
+            ".github/workflows/ci.yml": pr,
+            ".github/workflows/docker-build.yml": workflow("- run: npm ci", on="workflow_call")})
+        self.assertEqual(len(report.violations), 1)
+
+    def test_nested_local_toolchain_after_safe_chain_is_not_coverage(self) -> None:
+        report = run_audit({
+            ".github/actions/node/action.yml": "runs:\n  using: composite\n  steps:\n    - uses: actions/setup-node@v4\n",
+            ".github/actions/wrap/action.yml":
+                f"runs:\n  using: composite\n  steps:\n    - uses: {SC}\n    - uses: ./.github/actions/node\n",
+            ".github/workflows/ci.yml": workflow("""
+                - uses: ./.github/actions/wrap
+                - run: npm ci
+            """)})
+        self.assertEqual(len(report.violations), 1)
+
+    def test_local_action_with_continue_on_error_is_not_coverage(self) -> None:
+        report = run_audit({
+            ".github/actions/sc/action.yml": f"runs:\n  using: composite\n  steps:\n    - uses: {SC}\n",
+            ".github/workflows/ci.yml": workflow("""
+                - uses: ./.github/actions/sc
+                  continue-on-error: true
+                - run: npm ci
+            """)})
+        self.assertEqual(len(report.violations), 1)
+
+    def test_local_action_cycle_terminates(self) -> None:
+        report = run_audit({
+            ".github/actions/a/action.yml": "runs:\n  using: composite\n  steps:\n    - uses: ./.github/actions/a\n",
+            ".github/workflows/ci.yml": workflow("""
+                - uses: ./.github/actions/a
+                - run: npm ci
+            """)})
         self.assertEqual(len(report.violations), 1)
 
     def test_alpine_container_job_is_skipped(self) -> None:
