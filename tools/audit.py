@@ -411,11 +411,14 @@ def load_local_actions(root: Path) -> dict[str, list[Any]]:
 
 
 def release_only_callees(root: Path) -> set[str]:
-    """`.github/workflows/<file>` reusable workflows whose callers in this repo are all release-only."""
-    callers: dict[str, list[bool]] = {}
+    """`.github/workflows/<file>` reusable workflows whose callers in this repo are all release-only.
+
+    Resolved to a fixpoint, so release status carries through chains of reusable workflows.
+    """
     workflows = root / ".github" / "workflows"
     if not workflows.is_dir():
         return set()
+    docs: dict[str, dict[str, Any]] = {}
     for path in workflows.iterdir():
         if path.suffix not in (".yml", ".yaml"):
             continue
@@ -423,15 +426,22 @@ def release_only_callees(root: Path) -> set[str]:
             doc = yaml.safe_load(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
             continue
-        if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
-            continue
-        whole = release_only_reason(doc, path.name) is not None
-        for job in doc["jobs"].values():
-            uses = job.get("uses") if isinstance(job, dict) else None
-            if isinstance(uses, str) and uses.startswith("./.github/workflows/"):
-                callee = uses[2:].split("@", 1)[0]
-                callers.setdefault(callee, []).append(whole or release_job_reason(job) is not None)
-    return {callee for callee, flags in callers.items() if all(flags)}
+        if isinstance(doc, dict) and isinstance(doc.get("jobs"), dict):
+            docs[f".github/workflows/{path.name}"] = doc
+    release: set[str] = set()
+    while True:
+        callers: dict[str, list[bool]] = {}
+        for rel, doc in docs.items():
+            whole = release_only_reason(doc, rel, rel in release) is not None
+            for job in doc["jobs"].values():
+                uses = job.get("uses") if isinstance(job, dict) else None
+                if isinstance(uses, str) and uses.startswith("./.github/workflows/"):
+                    callee = uses[2:].split("@", 1)[0]
+                    callers.setdefault(callee, []).append(whole or release_job_reason(job) is not None)
+        found = {callee for callee, flags in callers.items() if all(flags)}
+        if found == release:
+            return release
+        release = found
 
 
 def audit_paths(paths: list[Path]) -> Report:

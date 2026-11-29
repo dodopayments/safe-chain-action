@@ -332,6 +332,14 @@ class WorkflowAuditTest(unittest.TestCase):
             ".github/workflows/deploy-target.yml": workflow("- run: npm ci", on="workflow_call")})
         self.assertEqual(report.violations, [])
 
+    def test_release_status_carries_through_nested_reusable_workflows(self) -> None:
+        call = "name: {n}\non: {on}\njobs:\n  d:\n    uses: ./.github/workflows/{t}\n"
+        report = run_audit({
+            ".github/workflows/release.yml": call.format(n="release", on="release", t="deploy-middle.yml"),
+            ".github/workflows/deploy-middle.yml": call.format(n="middle", on="workflow_call", t="deploy-target.yml"),
+            ".github/workflows/deploy-target.yml": workflow("- run: npm ci", on="workflow_call")})
+        self.assertEqual(report.violations, [])
+
     def test_reusable_workflow_called_from_pull_request_is_checked(self) -> None:
         pr = "name: ci\non: pull_request\njobs:\n  d:\n    uses: ./.github/workflows/docker-build.yml\n"
         report = run_audit({
