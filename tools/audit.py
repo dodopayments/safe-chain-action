@@ -66,7 +66,7 @@ INSTALL_PATTERNS = [
     ("pipx", re.compile(_CMD_START + r"pipx\s+" + _OPTS + r"install" + _END, re.M)),
     ("poetry", re.compile(_CMD_START + r"poetry\s+" + _OPTS + r"(?:install|add)" + _END, re.M)),
     # Download-and-run commands fetch packages from the registry too.
-    ("npx", re.compile(_CMD_START + r"(?:npx|pnpx|bunx|uvx)" + _END, re.M)),
+    ("npx", re.compile(_CMD_START + r"(?:npx|pnpx|bunx|uvx)(?!\s+" + _YARN_INFO + r")" + _END, re.M)),
     ("npx", re.compile(_CMD_START + r"(?:pnpm|yarn)\s+" + _OPTS + r"dlx" + _END, re.M)),
     ("npx", re.compile(_CMD_START + r"npm\s+" + _OPTS + r"exec" + _END, re.M)),
     ("npx", re.compile(_CMD_START + r"bun\s+" + _OPTS + r"x" + _END, re.M)),
@@ -83,8 +83,10 @@ _STATUS_OVERRIDE = re.compile(r"\b(?:always|failure|cancelled)\s*\(\s*\)")
 _ENABLED_ON = {"true"}
 
 # Workflows whose only triggers are these, and whose name or path matches _RELEASE_NAME, are out of
-# scope for the rollout (release/publish/deploy/docker workflows, follow-up wave R).
-_RELEASE_TRIGGERS = {"release", "workflow_dispatch", "schedule"}
+# scope for the rollout (release/publish/deploy/docker workflows, follow-up wave R). Branch pushes
+# count: a deploy-on-merge workflow must not be blocked by the 48h rule after the PR merged. A
+# workflow that also runs on pull_request is checked.
+_RELEASE_TRIGGERS = {"release", "workflow_dispatch", "schedule", "workflow_run"}
 _RELEASE_NAME = re.compile(r"release|publish|deploy|docker", re.IGNORECASE)
 
 
@@ -249,7 +251,7 @@ def release_only_reason(doc: dict[str, Any], rel_path: str) -> str | None:
     for name, config in triggers.items():
         if name in _RELEASE_TRIGGERS:
             continue
-        if name == "push" and isinstance(config, dict) and config and set(config) <= {"tags", "tags-ignore"}:
+        if name == "push":
             continue
         return None
     name = str(doc.get("name") or "")

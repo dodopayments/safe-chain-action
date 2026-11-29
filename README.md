@@ -149,7 +149,9 @@ or a download-and-run command (`npx`, `pnpx`, `bunx`, `uvx`, `pnpm`/`yarn dlx`, 
 `uv tool run`, `pipx run`) has a SHA-pinned `dodopayments/safe-chain-action` step after the last
 toolchain setup step and before the install. Release-only workflows, jobs gated on
 `if: github.event_name == 'release'`, reusable-workflow callers and Alpine container jobs are
-listed as skipped with a reason.
+listed as skipped with a reason. A workflow named like release/publish/deploy/docker counts as
+release-only when it has no `pull_request` trigger (for example deploy on push to main): the 48h
+rule must not block a deploy after the change already merged.
 
 ```sh
 pip install --require-hashes -r tools/requirements.txt

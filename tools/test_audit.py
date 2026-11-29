@@ -75,7 +75,7 @@ class InstallCommandTest(unittest.TestCase):
             "# npm ci", "echo done", "npm-install-helper", "mynpm ci",
             "yarn --version", "yarn -v", "yarn --help", "yarn -h", "yarn --version && node -v",
             "pip --version", "uv --version", "uv --directory web run pytest",
-            "npxyz", "bun xyz", "pipx list",
+            "npxyz", "bun xyz", "pipx list", "npx --version", "npx -v", "uvx --help", "bunx -h",
         ]:
             with self.subTest(script=script):
                 self.assertNone(script)
@@ -272,9 +272,19 @@ class WorkflowAuditTest(unittest.TestCase):
         report = run_audit({".github/workflows/sync.yml": workflow("- run: bun install", on="workflow_dispatch")})
         self.assertEqual(len(report.violations), 1)
 
-    def test_push_with_branches_is_not_release_only(self) -> None:
+    def test_deploy_on_branch_push_is_skipped(self) -> None:
         report = run_audit({".github/workflows/deploy.yml": workflow(
-            "- run: npm ci", on="{push: {branches: [main], tags: ['v*']}}")})
+            "- run: npm ci", on="{push: {branches: [main], tags: ['v*']}, workflow_dispatch: {}}")})
+        self.assertEqual(report.violations, [])
+        self.assertEqual(len(report.skipped), 1)
+
+    def test_deploy_that_also_builds_pull_requests_is_checked(self) -> None:
+        report = run_audit({".github/workflows/deploy.yml": workflow(
+            "- run: npm ci", on="{push: {branches: [main]}, pull_request: {}}")})
+        self.assertEqual(len(report.violations), 1)
+
+    def test_ci_on_branch_push_is_checked(self) -> None:
+        report = run_audit({".github/workflows/ci.yml": workflow("- run: npm ci", on="push")})
         self.assertEqual(len(report.violations), 1)
 
     def test_alpine_container_job_is_skipped(self) -> None:
