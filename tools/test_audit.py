@@ -49,6 +49,8 @@ class InstallCommandTest(unittest.TestCase):
             ("sudo pip install x", "pip"), ("uv sync --frozen", "uv"), ("uv pip install x", "uv"),
             ("uv tool install ruff", "uv"), ("pipx install poetry", "pipx"), ("poetry install", "poetry"),
             ("if true; then npm ci; fi", "npm"),
+            ("npm \\\n  ci", "npm"), ("pip \\\n  install \\\n  -r req.txt", "pip"),
+            ("npm --prefix web \\\n    install", "npm"),
         ]:
             with self.subTest(script=script):
                 self.assertFinds(script, manager)
@@ -128,6 +130,14 @@ class WorkflowAuditTest(unittest.TestCase):
         messages = [v.message for v in report.violations]
         self.assertEqual(len(messages), 2, messages)
         self.assertTrue(any("not pinned" in m for m in messages))
+
+    def test_line_continuation_install_is_violation(self) -> None:
+        report = run_audit({".github/workflows/ci.yml": workflow("""
+            - run: |
+                npm \\
+                  ci
+        """)})
+        self.assertEqual(len(report.violations), 1)
 
     def test_job_without_install_needs_nothing(self) -> None:
         report = run_audit({".github/workflows/ci.yml": workflow("- run: npm test")})

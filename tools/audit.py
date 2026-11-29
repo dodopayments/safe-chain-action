@@ -85,7 +85,8 @@ def _strip_comments(script: str) -> str:
 
 def install_commands(script: str) -> list[str]:
     """Return the package managers whose install commands appear in a shell script."""
-    text = _strip_comments(script)
+    # Join backslash line continuations (`npm \` + newline + `  ci`) before matching.
+    text = re.sub(r"\\\r?\n\s*", " ", _strip_comments(script))
     found: list[str] = []
     for manager, pattern in INSTALL_PATTERNS:
         if pattern.search(text) and manager not in found:

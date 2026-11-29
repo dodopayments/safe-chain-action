@@ -163,9 +163,18 @@ runs:
         command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 \
           || skip "Neither sha256sum nor shasum is available to verify the safe-chain binary."
 
+        # A cached file that fails the hash check is treated as a cache miss: it is never executed,
+        # and re-downloading keeps one bad (immutable) cache entry from failing every later job.
         if [ -f "$file" ]; then
-          echo "Using cached $SC_ASSET"
-        else
+          cached="$(sha256_of "$file")"
+          if [ "$cached" = "$SC_SHA256" ]; then
+            echo "Using cached $SC_ASSET"
+          else
+            echo "::warning title=safe-chain-action::Cached $SC_ASSET has SHA-256 $cached, expected $SC_SHA256. Discarding it and downloading again; delete the safe-chain-1.5.30-* cache entry and investigate."
+            rm -f "$file"
+          fi
+        fi
+        if [ ! -f "$file" ]; then
           command -v curl >/dev/null 2>&1 || skip "curl is not available to download safe-chain."
           mkdir -p "$dl_dir"
           echo "Downloading $url"
@@ -177,11 +186,11 @@ runs:
           mv -f "$file.part" "$file"
         fi
 
-        # Verify every time, whether the file came from the cache or was just downloaded.
+        # Verify before anything is executed; at this point a mismatch can only be a fresh download.
         actual="$(sha256_of "$file")"
         if [ "$actual" != "$SC_SHA256" ]; then
           discard_download
-          echo "::error title=safe-chain-action::SHA-256 mismatch for $SC_ASSET (expected $SC_SHA256, got $actual). Refusing to install. If the file came from the Actions cache, delete the safe-chain-1.5.30-* cache entry and investigate."
+          echo "::error title=safe-chain-action::SHA-256 mismatch for freshly downloaded $SC_ASSET (expected $SC_SHA256, got $actual). Refusing to install."
           exit 1
         fi
         echo "SHA-256 verified: $actual"
@@ -229,9 +238,18 @@ runs:
           }
         }
 
+        # A cached file that fails the hash check is treated as a cache miss: it is never executed,
+        # and re-downloading keeps one bad (immutable) cache entry from failing every later job.
         if (Test-Path -LiteralPath $file -PathType Leaf) {
-          Write-Output "Using cached $($env:SC_ASSET)"
-        } else {
+          $cached = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($cached -ceq $env:SC_SHA256) {
+            Write-Output "Using cached $($env:SC_ASSET)"
+          } else {
+            Write-Output "::warning title=safe-chain-action::Cached $($env:SC_ASSET) has SHA-256 $cached, expected $($env:SC_SHA256). Discarding it and downloading again; delete the safe-chain-1.5.30-* cache entry and investigate."
+            Remove-Item -LiteralPath $file -Force
+          }
+        }
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
           New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
           $downloaded = $false
           for ($attempt = 1; $attempt -le 3; $attempt++) {
@@ -254,11 +272,11 @@ runs:
           Move-Item -LiteralPath $part -Destination $file -Force
         }
 
-        # Verify every time, whether the file came from the cache or was just downloaded.
+        # Verify before anything is executed; at this point a mismatch can only be a fresh download.
         $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actual -cne $env:SC_SHA256) {
           Remove-Download
-          Write-Output "::error title=safe-chain-action::SHA-256 mismatch for $($env:SC_ASSET) (expected $($env:SC_SHA256), got $actual). Refusing to install. If the file came from the Actions cache, delete the safe-chain-1.5.30-* cache entry and investigate."
+          Write-Output "::error title=safe-chain-action::SHA-256 mismatch for freshly downloaded $($env:SC_ASSET) (expected $($env:SC_SHA256), got $actual). Refusing to install."
           exit 1
         }
         Write-Output "SHA-256 verified: $actual"
