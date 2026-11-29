@@ -66,7 +66,7 @@ INSTALL_PATTERNS = [
     ("pipx", re.compile(_CMD_START + r"pipx\s+" + _OPTS + r"install" + _END, re.M)),
     ("poetry", re.compile(_CMD_START + r"poetry\s+" + _OPTS + r"(?:install|add)" + _END, re.M)),
     # Download-and-run commands fetch packages from the registry too.
-    ("npx", re.compile(_CMD_START + r"(?:npx|pnpx|bunx|uvx)(?!\s+" + _YARN_INFO + r")" + _END, re.M)),
+    ("npx", re.compile(_CMD_START + r"(?:npx|pnpx|bunx|uvx)(?!\s+(?:--no-install|--no)" + _END + r"|\s+" + _YARN_INFO + r")" + _END, re.M)),
     ("npx", re.compile(_CMD_START + r"(?:pnpm|yarn)\s+" + _OPTS + r"dlx" + _END, re.M)),
     ("npx", re.compile(_CMD_START + r"npm\s+" + _OPTS + r"exec" + _END, re.M)),
     ("npx", re.compile(_CMD_START + r"bun\s+" + _OPTS + r"x" + _END, re.M)),
@@ -168,10 +168,37 @@ def _safe_chain_gap(step: dict[str, Any]) -> str | None:
     return None
 
 
-def check_steps(steps: Any, file: str, job: str, report: Report) -> None:
-    """Check one job's (or composite action's) steps and record violations."""
+def _local_action_steps(step: dict[str, Any], local: dict[str, list[Any]]) -> list[Any] | None:
+    uses = step.get("uses")
+    if not isinstance(uses, str) or not uses.startswith("./"):
+        return None
+    return local.get(uses.strip().rstrip("/"))
+
+
+def _covers(steps: list[Any]) -> tuple[bool, bool]:
+    """(sets up a toolchain, ends with safe-chain active) for a local composite action's steps."""
+    toolchain, safe = -1, -1
+    for i, s in enumerate(steps):
+        if not isinstance(s, dict):
+            continue
+        if _is_toolchain(s):
+            toolchain = i
+        ref = _safe_chain_ref(s)
+        if ref and _SHA.match(ref) and not _safe_chain_gap(s) and not _condition(s):
+            safe = i
+    return toolchain >= 0, safe >= 0 and safe > toolchain
+
+
+def check_steps(steps: Any, file: str, job: str, report: Report,
+                local: dict[str, list[Any]] | None = None) -> None:
+    """Check one job's (or composite action's) steps and record violations.
+
+    `local` maps `./path` of the repo's composite actions to their steps: a step using one counts
+    as a toolchain step if the action sets one up, and as a safe-chain step if it ends with one.
+    """
     if not isinstance(steps, list):
         return
+    local = local or {}
     last_toolchain = -1
     last_safe_chain = -1  # index of the latest SHA-pinned safe-chain step seen so far
     safe_chain_condition = ""  # its normalised `if:`; '' when it runs whenever earlier steps succeeded
@@ -198,6 +225,17 @@ def check_steps(steps: Any, file: str, job: str, report: Report) -> None:
             continue
         if _is_toolchain(step):
             last_toolchain = index
+            continue
+        inner = _local_action_steps(step, local)
+        if inner is not None:
+            toolchain, safe = _covers(inner)
+            if toolchain:
+                last_toolchain = index
+            if safe:
+                last_safe_chain, safe_chain_condition = index, _condition(step)
+                safe_chain_always = safe_chain_condition.lower() == "always()"
+                if safe_chain_always:
+                    safe_chain_condition = ""
             continue
         run = step.get("run")
         if not isinstance(run, str):
@@ -280,7 +318,7 @@ def _musl_container(job: dict[str, Any]) -> str | None:
     return None
 
 
-def audit_workflow(doc: Any, rel_path: str, report: Report) -> None:
+def audit_workflow(doc: Any, rel_path: str, report: Report, local: dict[str, list[Any]] | None = None) -> None:
     if not isinstance(doc, dict):
         report.violations.append(Finding(rel_path, "-", "not a YAML mapping"))
         return
@@ -307,10 +345,10 @@ def audit_workflow(doc: Any, rel_path: str, report: Report) -> None:
             report.skipped.append(Finding(
                 rel_path, str(job_id), f"musl container {image}: safe-chain cannot run there (accepted gap)"))
             continue
-        check_steps(job.get("steps"), rel_path, str(job_id), report)
+        check_steps(job.get("steps"), rel_path, str(job_id), report, local)
 
 
-def audit_action(doc: Any, rel_path: str, report: Report) -> None:
+def audit_action(doc: Any, rel_path: str, report: Report, local: dict[str, list[Any]] | None = None) -> None:
     if not isinstance(doc, dict):
         report.violations.append(Finding(rel_path, "-", "not a YAML mapping"))
         return
@@ -319,7 +357,7 @@ def audit_action(doc: Any, rel_path: str, report: Report) -> None:
         report.skipped.append(Finding(rel_path, "-", "not a composite action"))
         return
     report.checked.append(rel_path)
-    check_steps(runs.get("steps"), rel_path, "(composite)", report)
+    check_steps(runs.get("steps"), rel_path, "(composite)", report, local)
 
 
 def _is_action_file(path: Path) -> bool:
@@ -339,11 +377,31 @@ def discover(root: Path) -> list[Path]:
     return files
 
 
+def load_local_actions(root: Path) -> dict[str, list[Any]]:
+    """`./<dir>` -> steps of each local composite action under .github/actions."""
+    local: dict[str, list[Any]] = {}
+    actions = root / ".github" / "actions"
+    if not actions.is_dir():
+        return local
+    for path in actions.rglob("action.y*ml"):
+        if not _is_action_file(path):
+            continue
+        try:
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            continue
+        runs = doc.get("runs") if isinstance(doc, dict) else None
+        if isinstance(runs, dict) and runs.get("using") == "composite" and isinstance(runs.get("steps"), list):
+            local["./" + path.parent.relative_to(root).as_posix()] = runs["steps"]
+    return local
+
+
 def audit_paths(paths: list[Path]) -> Report:
     report = Report()
     for root in paths:
         root = root.resolve()
         base = root.parent if root.is_file() else root
+        local = {} if root.is_file() else load_local_actions(root)
         for path in discover(root):
             rel = f"{base.name}/{path.relative_to(base).as_posix()}"
             try:
@@ -352,9 +410,9 @@ def audit_paths(paths: list[Path]) -> Report:
                 report.violations.append(Finding(rel, "-", f"cannot parse: {exc}".splitlines()[0]))
                 continue
             if _is_action_file(path):
-                audit_action(doc, rel, report)
+                audit_action(doc, rel, report, local)
             else:
-                audit_workflow(doc, rel, report)
+                audit_workflow(doc, rel, report, local)
     return report
 
 

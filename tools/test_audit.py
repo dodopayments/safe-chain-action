@@ -76,6 +76,7 @@ class InstallCommandTest(unittest.TestCase):
             "yarn --version", "yarn -v", "yarn --help", "yarn -h", "yarn --version && node -v",
             "pip --version", "uv --version", "uv --directory web run pytest",
             "npxyz", "bun xyz", "pipx list", "npx --version", "npx -v", "uvx --help", "bunx -h",
+            "npx --no-install nango compile", "npx --no tsc",
         ]:
             with self.subTest(script=script):
                 self.assertNone(script)
@@ -287,6 +288,42 @@ class WorkflowAuditTest(unittest.TestCase):
     def test_ci_on_branch_push_is_checked(self) -> None:
         report = run_audit({".github/workflows/ci.yml": workflow("- run: npm ci", on="push")})
         self.assertEqual(len(report.violations), 1)
+
+    def test_local_action_with_safe_chain_covers_job(self) -> None:
+        action = f"""
+            runs:
+              using: composite
+              steps:
+                - uses: actions/setup-node@v4
+                - uses: {SC}
+                - run: npm ci
+                  shell: bash
+        """
+        report = run_audit({
+            ".github/actions/setup-deps/action.yml": action,
+            ".github/workflows/ci.yml": workflow("""
+                - uses: actions/checkout@v4
+                - uses: ./.github/actions/setup-deps
+                - run: npx vitest run
+            """)})
+        self.assertEqual(report.violations, [])
+
+    def test_local_toolchain_action_after_safe_chain_shadows_it(self) -> None:
+        action = """
+            runs:
+              using: composite
+              steps:
+                - uses: actions/setup-node@v4
+        """
+        report = run_audit({
+            ".github/actions/node/action.yml": action,
+            ".github/workflows/ci.yml": workflow(f"""
+                - uses: {SC}
+                - uses: ./.github/actions/node
+                - run: npm ci
+            """)})
+        self.assertEqual(len(report.violations), 1)
+        self.assertIn("shadows its shims", report.violations[0].message)
 
     def test_alpine_container_job_is_skipped(self) -> None:
         report = run_audit({".github/workflows/ci.yml": workflow(
