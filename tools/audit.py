@@ -42,17 +42,11 @@ TOOLCHAIN_ACTIONS = (
 # A command word at the start of a shell command: line start, or after ; & | ( ` $( or `then`/`do`.
 _CMD_START = r"(?:^|[;&|(`]|\$\(|\bthen\b|\bdo\b|\bexec\b|\bsudo\b|\bxargs\b)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
 _END = r"(?=$|[\s;&|)`])"
-_SUBCOMMANDS = r"(?:install|i|ci|add|sync|pip|tool)"
-
-
-def _opts() -> str:
-    """Global options before the subcommand, e.g. `npm --prefix web ci`, `uv --directory web sync`,
-    `pip --disable-pip-version-check install`. An option's separate value is never a subcommand."""
-    value = r"\s+(?!-)(?!" + _SUBCOMMANDS + _END + r")[^\s;&|]+"
-    return r"(?:-{1,2}[A-Za-z][\w-]*(?:=\S+|" + value + r")?\s+)*"
-
-
-_OPTS = _opts()
+# Global options before the subcommand, e.g. `npm --prefix web ci`, `uv --directory web sync`,
+# `pip --disable-pip-version-check install`. Whether an option takes a separate value is unknown,
+# so the value is optional and the regex backtracks: `npm --prefix tool ci` reads `tool` as the
+# value, `npm --silent install` reads `install` as the subcommand. Any directory name works.
+_OPTS = r"(?:-{1,2}[A-Za-z][\w-]*(?:=\S+|\s+[^\s;&|-][^\s;&|]*)?\s+)*"
 _PIP = r"(?:pip3?|python[0-9.]*\s+-m\s+pip)\s+" + _OPTS
 # `yarn --version`, `yarn -v`, `yarn --help`, `yarn -h` only print information.
 _YARN_INFO = r"-(?:-version|-help|v|h)" + _END
@@ -74,7 +68,13 @@ INSTALL_PATTERNS = [
 ]
 
 # `if:` values that do not make a step conditional on anything but earlier steps' success.
-_UNCONDITIONAL = {"", "true", "success()", "always()"}
+_UNCONDITIONAL = {"", "true", "success()"}
+# Status functions that let a step run after an earlier step failed, i.e. possibly after the
+# safe-chain step was skipped by the default success() check.
+_STATUS_OVERRIDE = re.compile(r"\b(?:always|failure|cancelled)\s*\(\s*\)")
+# `enabled:` values that turn the action off: literal strings, not expressions such as the
+# kill-switch `${{ vars.SAFE_CHAIN_ENABLED != 'false' }}`.
+_ENABLED_ON = {"true"}
 
 # Workflows whose only triggers are these, and whose name or path matches _RELEASE_NAME, are out of
 # scope for the rollout (release/publish/deploy/docker workflows, follow-up wave R).
