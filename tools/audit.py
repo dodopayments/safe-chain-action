@@ -42,22 +42,39 @@ TOOLCHAIN_ACTIONS = (
 # A command word at the start of a shell command: line start, or after ; & | ( ` $( or `then`/`do`.
 _CMD_START = r"(?:^|[;&|(`]|\$\(|\bthen\b|\bdo\b|\bexec\b|\bsudo\b|\bxargs\b)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
 _END = r"(?=$|[\s;&|)`])"
-# Global options before the subcommand, e.g. `npm --prefix web ci`, `pnpm -r --filter x install`.
-_OPTS = r"(?:-{1,2}[A-Za-z][\w-]*(?:=\S+|\s+(?!-)(?!(?:install|i|ci|add)" + _END + r")[^\s;&|]+)?\s+)*"
+_SUBCOMMANDS = r"(?:install|i|ci|add|sync|pip|tool)"
+
+
+def _opts() -> str:
+    """Global options before the subcommand, e.g. `npm --prefix web ci`, `uv --directory web sync`,
+    `pip --disable-pip-version-check install`. An option's separate value is never a subcommand."""
+    value = r"\s+(?!-)(?!" + _SUBCOMMANDS + _END + r")[^\s;&|]+"
+    return r"(?:-{1,2}[A-Za-z][\w-]*(?:=\S+|" + value + r")?\s+)*"
+
+
+_OPTS = _opts()
+_PIP = r"(?:pip3?|python[0-9.]*\s+-m\s+pip)\s+" + _OPTS
+# `yarn --version`, `yarn -v`, `yarn --help`, `yarn -h` only print information.
+_YARN_INFO = r"-(?:-version|-help|v|h)" + _END
 INSTALL_PATTERNS = [
     ("npm", re.compile(
         _CMD_START + r"npm\s+" + _OPTS
         + r"(?:install|i|ci|add|it|cit|clean-install|install-test|install-ci-test)" + _END, re.M)),
-    # Bare `yarn` (optionally followed by flags) installs; `yarn build` does not.
-    ("yarn", re.compile(_CMD_START + r"yarn(?=$|[;&|)`]|\s+-|\s*$)", re.M)),
+    # Bare `yarn` (optionally followed by flags) installs; `yarn build` and `yarn --version` do not.
+    ("yarn", re.compile(_CMD_START + r"yarn(?=$|[;&|)`]|\s*$|\s+-(?!" + _YARN_INFO[1:] + r"))", re.M)),
     ("yarn", re.compile(_CMD_START + r"yarn\s+" + _OPTS + r"(?:install|add)" + _END, re.M)),
     ("pnpm", re.compile(_CMD_START + r"pnpm\s+" + _OPTS + r"(?:install|i|add)" + _END, re.M)),
     ("bun", re.compile(_CMD_START + r"bun\s+" + _OPTS + r"(?:install|i|add)" + _END, re.M)),
-    ("pip", re.compile(_CMD_START + r"(?:pip3?|python[0-9.]*\s+-m\s+pip)\s+install" + _END, re.M)),
-    ("uv", re.compile(_CMD_START + r"uv\s+(?:sync|add|pip\s+install|tool\s+install)" + _END, re.M)),
-    ("pipx", re.compile(_CMD_START + r"pipx\s+install" + _END, re.M)),
-    ("poetry", re.compile(_CMD_START + r"poetry\s+(?:install|add)" + _END, re.M)),
+    ("pip", re.compile(_CMD_START + _PIP + r"install" + _END, re.M)),
+    ("uv", re.compile(
+        _CMD_START + r"uv\s+" + _OPTS + r"(?:sync|add|pip\s+" + _OPTS + r"install|tool\s+" + _OPTS + r"install)"
+        + _END, re.M)),
+    ("pipx", re.compile(_CMD_START + r"pipx\s+" + _OPTS + r"install" + _END, re.M)),
+    ("poetry", re.compile(_CMD_START + r"poetry\s+" + _OPTS + r"(?:install|add)" + _END, re.M)),
 ]
+
+# `if:` values that do not make a step conditional on anything but earlier steps' success.
+_UNCONDITIONAL = {"", "true", "success()", "always()"}
 
 # Workflows whose only triggers are these, and whose name or path matches _RELEASE_NAME, are out of
 # scope for the rollout (release/publish/deploy/docker workflows, follow-up wave R).
@@ -111,12 +128,26 @@ def _safe_chain_ref(step: dict[str, Any]) -> str | None:
     return match.group("ref") if match else None
 
 
+def _condition(step: dict[str, Any]) -> str:
+    """Normalised `if:` of a step: `${{ }}` stripped, whitespace collapsed; '' if unconditional."""
+    cond = step.get("if")
+    if cond is None or cond is True:
+        return ""
+    text = str(cond).strip()
+    match = re.fullmatch(r"\$\{\{(.*)\}\}", text, re.S)
+    if match:
+        text = match.group(1).strip()
+    text = " ".join(text.split())
+    return "" if text.lower() in _UNCONDITIONAL else text
+
+
 def check_steps(steps: Any, file: str, job: str, report: Report) -> None:
     """Check one job's (or composite action's) steps and record violations."""
     if not isinstance(steps, list):
         return
     last_toolchain = -1
     last_safe_chain = -1  # index of the latest SHA-pinned safe-chain step seen so far
+    safe_chain_condition = ""  # its normalised `if:`; '' when it always runs
     for index, step in enumerate(steps):
         if not isinstance(step, dict):
             continue
@@ -124,6 +155,7 @@ def check_steps(steps: Any, file: str, job: str, report: Report) -> None:
         if ref is not None:
             if _SHA.match(ref):
                 last_safe_chain = index
+                safe_chain_condition = _condition(step)
             else:
                 report.violations.append(Finding(
                     file, job, f"step {index + 1}: {ACTION_REPO}@{ref} is not pinned to a 40-character commit SHA"))
@@ -147,6 +179,13 @@ def check_steps(steps: Any, file: str, job: str, report: Report) -> None:
                 file, job,
                 f"{label!s} ({what} install): toolchain setup at step {last_toolchain + 1} runs after the "
                 f"safe-chain step at step {last_safe_chain + 1} and shadows its shims"))
+        elif safe_chain_condition and _condition(step) != safe_chain_condition:
+            # The safe-chain step can be skipped (if: ...) while this install still runs. An install
+            # guarded by exactly the same condition is covered; anything else is reported.
+            report.violations.append(Finding(
+                file, job,
+                f"{label!s} ({what} install): the safe-chain step at step {last_safe_chain + 1} only runs "
+                f"if `{safe_chain_condition}`, but this install does not share that condition"))
 
 
 def _triggers(doc: dict[str, Any]) -> dict[str, Any]:

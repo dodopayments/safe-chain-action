@@ -51,6 +51,10 @@ class InstallCommandTest(unittest.TestCase):
             ("if true; then npm ci; fi", "npm"),
             ("npm \\\n  ci", "npm"), ("pip \\\n  install \\\n  -r req.txt", "pip"),
             ("npm --prefix web \\\n    install", "npm"),
+            ("pip --disable-pip-version-check install -r requirements.txt", "pip"),
+            ("python -m pip --no-cache-dir install x", "pip"), ("uv --directory web sync", "uv"),
+            ("uv --project api pip install x", "uv"), ("uv pip --quiet install x", "uv"),
+            ("yarn --immutable", "yarn"),
         ]:
             with self.subTest(script=script):
                 self.assertFinds(script, manager)
@@ -60,6 +64,8 @@ class InstallCommandTest(unittest.TestCase):
             "npm run build", "npm test", "npm --silent run lint", "yarn build", "yarn test --ci",
             "pnpm run i18n", "bun run build", "bunx tsc", "pip list", "pip freeze", "uv run pytest",
             "# npm ci", "echo done", "npm-install-helper", "mynpm ci",
+            "yarn --version", "yarn -v", "yarn --help", "yarn -h", "yarn --version && node -v",
+            "pip --version", "uv --version", "uv --directory web run pytest",
         ]:
             with self.subTest(script=script):
                 self.assertNone(script)
@@ -130,6 +136,34 @@ class WorkflowAuditTest(unittest.TestCase):
         messages = [v.message for v in report.violations]
         self.assertEqual(len(messages), 2, messages)
         self.assertTrue(any("not pinned" in m for m in messages))
+
+    def test_conditional_action_with_unconditional_install_is_violation(self) -> None:
+        for cond in ("${{ false }}", "github.event_name == 'push'"):
+            with self.subTest(cond=cond):
+                report = run_audit({".github/workflows/ci.yml": workflow(f"""
+                    - uses: {SC}
+                      if: {cond}
+                    - run: npm ci
+                """)})
+                self.assertEqual(len(report.violations), 1)
+                self.assertIn("only runs if", report.violations[0].message)
+
+    def test_conditional_action_with_same_condition_passes(self) -> None:
+        report = run_audit({".github/workflows/ci.yml": workflow(f"""
+            - uses: {SC}
+              if: ${{{{ matrix.os != 'alpine' }}}}
+            - run: npm ci
+              if: matrix.os != 'alpine'
+        """)})
+        self.assertEqual(report.violations, [])
+
+    def test_success_condition_counts_as_unconditional(self) -> None:
+        report = run_audit({".github/workflows/ci.yml": workflow(f"""
+            - uses: {SC}
+              if: ${{{{ success() }}}}
+            - run: npm ci
+        """)})
+        self.assertEqual(report.violations, [])
 
     def test_line_continuation_install_is_violation(self) -> None:
         report = run_audit({".github/workflows/ci.yml": workflow("""
