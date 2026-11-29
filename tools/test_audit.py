@@ -162,6 +162,63 @@ class WorkflowAuditTest(unittest.TestCase):
         """)})
         self.assertEqual(report.violations, [])
 
+    def test_install_after_failure_needs_always_safe_chain(self) -> None:
+        for cond in ("always()", "${{ failure() }}", "always() && matrix.x", "cancelled()"):
+            with self.subTest(cond=cond):
+                report = run_audit({".github/workflows/ci.yml": workflow(f"""
+                    - uses: {SC}
+                    - run: npm ci
+                      if: {cond}
+                """)})
+                self.assertEqual(len(report.violations), 1)
+                self.assertIn("can run after", report.violations[0].message)
+        report = run_audit({".github/workflows/ci.yml": workflow(f"""
+            - uses: {SC}
+              if: ${{{{ always() }}}}
+            - run: npm ci
+              if: always()
+            - run: pip install x
+        """)})
+        self.assertEqual(report.violations, [])
+
+    def test_continue_on_error_safe_chain_is_not_coverage(self) -> None:
+        for coe in ("true", "${{ matrix.experimental }}"):
+            with self.subTest(coe=coe):
+                report = run_audit({".github/workflows/ci.yml": workflow(f"""
+                    - uses: {SC}
+                      continue-on-error: {coe}
+                    - run: npm ci
+                """)})
+                messages = [v.message for v in report.violations]
+                self.assertEqual(len(messages), 2, messages)
+                self.assertTrue(any("continue-on-error" in m for m in messages))
+        report = run_audit({".github/workflows/ci.yml": workflow(f"""
+            - uses: {SC}
+              continue-on-error: false
+            - run: npm ci
+        """)})
+        self.assertEqual(report.violations, [])
+
+    def test_literally_disabled_safe_chain_is_not_coverage(self) -> None:
+        report = run_audit({".github/workflows/ci.yml": workflow(f"""
+            - uses: {SC}
+              with:
+                enabled: 'false'
+            - run: npm ci
+        """)})
+        messages = [v.message for v in report.violations]
+        self.assertEqual(len(messages), 2, messages)
+        self.assertTrue(any("is disabled" in m for m in messages))
+        for enabled in ("'true'", "true", "${{ vars.SAFE_CHAIN_ENABLED != 'false' }}"):
+            with self.subTest(enabled=enabled):
+                report = run_audit({".github/workflows/ci.yml": workflow(f"""
+                    - uses: {SC}
+                      with:
+                        enabled: {enabled}
+                    - run: npm ci
+                """)})
+                self.assertEqual(report.violations, [])
+
     def test_success_condition_counts_as_unconditional(self) -> None:
         report = run_audit({".github/workflows/ci.yml": workflow(f"""
             - uses: {SC}
