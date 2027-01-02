@@ -80,7 +80,7 @@ The action writes `$RUNNER_TEMP/safe-chain/config.json`, which already exempts o
 
 ```json
 {"_managedBy":"dodopayments/safe-chain-action",
- "npm":{"minimumPackageAgeExclusions":["@dodopayments/*","dodopayments"]},
+ "npm":{"minimumPackageAgeExclusions":["@dodopayments/*","dodopayments","dodopayments-mcp","dodopayments-checkout"]},
  "pip":{"minimumPackageAgeExclusions":["dodopayments"]}}
 ```
 
