@@ -200,7 +200,7 @@ runs:
         mkdir -p "$base/bin"
         cp "$file" "$bin"
         chmod 0755 "$bin"
-        printf '%s\n' '{"_managedBy":"dodopayments/safe-chain-action","npm":{"minimumPackageAgeExclusions":["@dodopayments/*","dodopayments"]},"pip":{"minimumPackageAgeExclusions":["dodopayments"]}}' > "$base/config.json"
+        printf '%s\n' '{"_managedBy":"dodopayments/safe-chain-action","npm":{"minimumPackageAgeExclusions":["@dodopayments/*","dodopayments","dodopayments-mcp","dodopayments-checkout"]},"pip":{"minimumPackageAgeExclusions":["dodopayments"]}}' > "$base/config.json"
 
         # Creates <base>/shims and appends <base>/shims and <base>/bin to GITHUB_PATH.
         "$bin" setup-ci
@@ -285,7 +285,7 @@ runs:
         # config.json, shims\ and certs\ all live under <base>.
         New-Item -ItemType Directory -Force -Path $binDir | Out-Null
         Copy-Item -LiteralPath $file -Destination $bin -Force
-        $config = '{"_managedBy":"dodopayments/safe-chain-action","npm":{"minimumPackageAgeExclusions":["@dodopayments/*","dodopayments"]},"pip":{"minimumPackageAgeExclusions":["dodopayments"]}}'
+        $config = '{"_managedBy":"dodopayments/safe-chain-action","npm":{"minimumPackageAgeExclusions":["@dodopayments/*","dodopayments","dodopayments-mcp","dodopayments-checkout"]},"pip":{"minimumPackageAgeExclusions":["dodopayments"]}}'
         [System.IO.File]::WriteAllText((Join-Path $base 'config.json'), $config + "`n")
 
         # Creates <base>\shims (.cmd shims) and appends <base>\shims and <base>\bin to GITHUB_PATH.
